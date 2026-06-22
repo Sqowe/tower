@@ -81,7 +81,8 @@ async def verify_api_key(auth_header: str = Security(api_key_header)) -> bool:
         HTTPException: 401 if key is invalid or missing
     """
     if not auth_header or auth_header != f"Bearer {PROXY_API_KEY}":
-        logger.warning("Access attempt with invalid API key.")
+        received_prefix = auth_header[:30] if auth_header else '(empty)'
+        logger.warning(f"Access attempt with invalid API key. Received: '{received_prefix}...'")
         raise HTTPException(status_code=401, detail="Invalid or missing API Key")
     return True
 
