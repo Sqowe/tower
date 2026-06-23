@@ -1340,9 +1340,12 @@ def build_kiro_history(messages: List[UnifiedMessage], model_id: str) -> List[Di
         if msg.role == "user":
             content = extract_text_content(msg.content)
             
-            # Fallback for empty content - Kiro API requires non-empty content
+            # Fallback for empty content - Kiro API requires non-empty content.
+            # When tool_results are present, the message is a tool-result delivery,
+            # not a user prompt. Use a system marker (LiteLLM convention) to avoid
+            # injecting text that the model interprets as user intent.
             if not content:
-                content = "(empty placeholder)"
+                content = "[System: Tool results provided below]" if msg.tool_results else "(empty placeholder)"
             
             user_input = {
                 "content": content,
@@ -1513,8 +1516,9 @@ def build_kiro_payload(
         current_content = "(empty placeholder)"
     
     # If content is empty - use placeholder
+    # Same logic: tool-result-only current messages get a system marker
     if not current_content:
-        current_content = "(empty placeholder)"
+        current_content = "[System: Tool results provided below]" if current_message.tool_results else "(empty placeholder)"
     
     # Process images in current message - extract from message or content
     # IMPORTANT: images go directly into userInputMessage, NOT into userInputMessageContext
@@ -1547,7 +1551,10 @@ def build_kiro_payload(
             user_input_context["toolResults"] = tool_results
     
     # Inject thinking tags if enabled (only for the current/last user message)
-    if current_message.role == "user":
+    # Skip injection for tool-result-only messages — they carry no user intent,
+    # and injecting tags makes the model think the user sent an empty message.
+    is_tool_result_only = current_message.tool_results and not extract_text_content(current_message.content).strip()
+    if current_message.role == "user" and not is_tool_result_only:
         current_content = inject_thinking_tags(current_content, thinking_config)
     
     # Build userInputMessage
