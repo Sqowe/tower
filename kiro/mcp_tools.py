@@ -71,6 +71,48 @@ def generate_random_id(length: int) -> str:
 
 
 # ==================================================================================================
+# Injection Opt-Out Detection
+# ==================================================================================================
+
+def client_opted_out_of_tools(tools, tool_choice) -> bool:
+    """
+    Detect whether the client explicitly opted out of tool use.
+
+    Used to decide whether web_search auto-injection (Path B) should be skipped,
+    so an explicit "no tools" request is honored instead of silently overridden.
+
+    Opt-out signals (either is sufficient):
+    - tool_choice forbids tools:
+        * OpenAI:    tool_choice == "none"
+        * Anthropic: tool_choice == {"type": "none"} (or an object exposing .type == "none")
+    - tools is an explicit empty list ([]).
+      NOTE: tools is None means the field was omitted, which is NOT an opt-out —
+      that case still receives auto-injection (the whole point of Path B).
+
+    Args:
+        tools: The request's tools field (list, [], or None)
+        tool_choice: The request's tool_choice field (str, dict, Pydantic model, or None)
+
+    Returns:
+        True if web_search injection should be skipped, False otherwise.
+    """
+    # Explicit empty tools list → client wants zero tools (None = omitted, not opt-out)
+    if isinstance(tools, list) and len(tools) == 0:
+        return True
+
+    # tool_choice == "none" across the supported shapes
+    if tool_choice is not None:
+        if isinstance(tool_choice, str):
+            return tool_choice == "none"
+        if isinstance(tool_choice, dict):
+            return tool_choice.get("type") == "none"
+        # Pydantic model or other object exposing .type
+        return getattr(tool_choice, "type", None) == "none"
+
+    return False
+
+
+# ==================================================================================================
 # MCP API Functions
 # ==================================================================================================
 

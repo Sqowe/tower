@@ -54,7 +54,7 @@ from kiro.http_client import KiroHttpClient
 from kiro.utils import generate_conversation_id
 from kiro.tokenizer import estimate_request_tokens
 from kiro.config import WEB_SEARCH_ENABLED
-from kiro.mcp_tools import handle_native_web_search
+from kiro.mcp_tools import handle_native_web_search, client_opted_out_of_tools
 
 # Import debug_logger
 try:
@@ -252,32 +252,37 @@ async def messages(
     # WebSearch Support - Path B: Auto-Injection (MCP Tool Emulation)
     # ==============================================================================
     
-    # Auto-inject web_search tool if enabled (Path B - MCP emulation)
+    # Auto-inject web_search tool if enabled (Path B - MCP emulation).
+    # Respect explicit opt-out: tool_choice="none" or an explicit empty tools list ([]).
+    # (tools=None means the field was omitted — still eligible for injection.)
     if WEB_SEARCH_ENABLED:
-        if request_data.tools is None:
-            request_data.tools = []
-        
-        # Check if web_search already exists (by name)
-        has_ws = any(
-            getattr(tool, "name", "") == "web_search"
-            for tool in request_data.tools
-        )
-        
-        if not has_ws:
-            from kiro.models_anthropic import AnthropicTool
-            web_search_tool = AnthropicTool(
-                name="web_search",
-                description="Search the web for current information. Use when you need up-to-date data from the internet.",
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string", "description": "Search query"}
-                    },
-                    "required": ["query"]
-                }
+        if client_opted_out_of_tools(request_data.tools, request_data.tool_choice):
+            logger.debug("Skipped web_search auto-injection: client opted out (tool_choice=none or empty tools list)")
+        else:
+            if request_data.tools is None:
+                request_data.tools = []
+
+            # Check if web_search already exists (by name)
+            has_ws = any(
+                getattr(tool, "name", "") == "web_search"
+                for tool in request_data.tools
             )
-            request_data.tools.append(web_search_tool)
-            logger.debug("Auto-injected web_search tool for MCP emulation (Path B)")
+
+            if not has_ws:
+                from kiro.models_anthropic import AnthropicTool
+                web_search_tool = AnthropicTool(
+                    name="web_search",
+                    description="Search the web for current information. Use when you need up-to-date data from the internet.",
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Search query"}
+                        },
+                        "required": ["query"]
+                    }
+                )
+                request_data.tools.append(web_search_tool)
+                logger.debug("Auto-injected web_search tool for MCP emulation (Path B)")
     
     # ==============================================================================
     # WebSearch Support - Path A: Native Anthropic (Early Return)

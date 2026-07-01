@@ -24,7 +24,8 @@ from kiro.mcp_tools import (
     extract_query_from_messages,
     handle_native_web_search,
     generate_anthropic_web_search_sse,
-    generate_openai_web_search_sse
+    generate_openai_web_search_sse,
+    client_opted_out_of_tools,
 )
 
 
@@ -600,3 +601,56 @@ class TestOpenAISSEEmulation:
         
         print("Checking for usage information...")
         assert any('"usage"' in chunk for chunk in chunks)
+
+
+# ==================================================================================================
+# Tests for Injection Opt-Out Detection (client_opted_out_of_tools)
+# ==================================================================================================
+
+class _ToolChoiceObj:
+    """Minimal stand-in for a Pydantic tool_choice model exposing .type."""
+
+    def __init__(self, type_):
+        self.type = type_
+
+
+class TestClientOptedOutOfTools:
+    """Tests for client_opted_out_of_tools() — the web_search injection opt-out guard."""
+
+    @pytest.mark.parametrize(
+        "tools, tool_choice, expected",
+        [
+            # tools field: None (omitted) is NOT an opt-out; [] (explicit empty) IS
+            (None, None, False),
+            ([], None, True),
+            ([{"name": "x"}], None, False),
+            # OpenAI-style string tool_choice
+            (None, "none", True),
+            (None, "auto", False),
+            (None, "required", False),
+            # Anthropic / dict-style tool_choice
+            (None, {"type": "none"}, True),
+            (None, {"type": "auto"}, False),
+            (None, {"type": "any"}, False),
+            (None, {"type": "tool", "name": "x"}, False),
+            # OpenAI forced-function dict is NOT an opt-out
+            (None, {"type": "function", "function": {"name": "x"}}, False),
+            # Pydantic-object tool_choice exposing .type
+            (None, _ToolChoiceObj("none"), True),
+            (None, _ToolChoiceObj("auto"), False),
+            # Either signal alone is sufficient (opt-out wins over present tools / non-none choice)
+            ([{"name": "x"}], "none", True),
+            ([], "auto", True),
+        ],
+    )
+    def test_opt_out_matrix(self, tools, tool_choice, expected):
+        """
+        What it does: Verifies opt-out detection across tools/tool_choice shapes.
+        Purpose: Ensure web_search injection is skipped only on explicit opt-out
+                 (tool_choice="none" or an explicit empty tools list), and never on
+                 an omitted tools field (None).
+        """
+        print(f"Action: client_opted_out_of_tools(tools={tools!r}, tool_choice={tool_choice!r})")
+        result = client_opted_out_of_tools(tools, tool_choice)
+        print(f"Comparing: Expected {expected}, Got {result}")
+        assert result is expected
