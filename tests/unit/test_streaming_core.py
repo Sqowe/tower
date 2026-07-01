@@ -27,6 +27,7 @@ from kiro.streaming_core import (
     calculate_tokens_from_context_usage,
     stream_with_first_token_retry,
     _process_chunk,
+    _strip_echoed_filler,
 )
 
 
@@ -58,6 +59,106 @@ def mock_parser():
     parser.feed.return_value = []
     parser.get_tool_calls.return_value = []
     return parser
+
+
+# ==================================================================================================
+# Helpers for async-generator tests
+# ==================================================================================================
+
+async def _events_agen(events):
+    """Yield the given KiroEvents as an async generator."""
+    for event in events:
+        yield event
+
+
+async def _collect_events(agen):
+    """Collect an async generator of KiroEvents into a list."""
+    return [event async for event in agen]
+
+
+# ==================================================================================================
+# Tests for _strip_echoed_filler
+# ==================================================================================================
+
+class TestStripEchoedFiller:
+    """
+    Tests for _strip_echoed_filler — suppresses a lone "." (EMPTY_CONTENT_PLACEHOLDER)
+    that the model echoes before tool calls, while preserving legitimate content.
+    """
+
+    @pytest.mark.asyncio
+    async def test_drops_lone_dot_before_tool_call(self):
+        """The echoed "." before a tool call must not reach the client."""
+        events = [
+            KiroEvent(type="content", content="."),
+            KiroEvent(type="tool_use", tool_use={"id": "c1", "name": "read"}),
+        ]
+        out = await _collect_events(_strip_echoed_filler(_events_agen(events)))
+        assert [e.type for e in out] == ["tool_use"]
+
+    @pytest.mark.asyncio
+    async def test_drops_dot_plus_whitespace_before_tool_call(self):
+        """A filler run of dot + whitespace before a tool call is dropped."""
+        events = [
+            KiroEvent(type="content", content="."),
+            KiroEvent(type="content", content="\n"),
+            KiroEvent(type="tool_use", tool_use={"id": "c1", "name": "edit"}),
+        ]
+        out = await _collect_events(_strip_echoed_filler(_events_agen(events)))
+        assert [e.type for e in out] == ["tool_use"]
+
+    @pytest.mark.asyncio
+    async def test_preserves_real_content_before_tool_call(self):
+        """Real preamble text before a tool call is preserved."""
+        events = [
+            KiroEvent(type="content", content="Let me check"),
+            KiroEvent(type="tool_use", tool_use={"id": "c1", "name": "read"}),
+        ]
+        out = await _collect_events(_strip_echoed_filler(_events_agen(events)))
+        assert [e.type for e in out] == ["content", "tool_use"]
+        assert out[0].content == "Let me check"
+
+    @pytest.mark.asyncio
+    async def test_preserves_content_starting_with_dot(self):
+        """Content that merely starts with a dot (e.g. .gitignore) is preserved, not dropped."""
+        events = [
+            KiroEvent(type="content", content="."),
+            KiroEvent(type="content", content="gitignore is ignored"),
+        ]
+        out = await _collect_events(_strip_echoed_filler(_events_agen(events)))
+        assert "".join(e.content for e in out if e.type == "content") == ".gitignore is ignored"
+
+    @pytest.mark.asyncio
+    async def test_keeps_dots_only_reply_without_tool_call(self):
+        """A genuine dots-only reply (no tool call) is preserved, not swallowed."""
+        events = [KiroEvent(type="content", content=".")]
+        out = await _collect_events(_strip_echoed_filler(_events_agen(events)))
+        assert [e.type for e in out] == ["content"]
+        assert out[0].content == "."
+
+    @pytest.mark.asyncio
+    async def test_passes_through_normal_stream(self):
+        """Normal content/usage streams are untouched."""
+        events = [
+            KiroEvent(type="content", content="Hello"),
+            KiroEvent(type="content", content=" world"),
+            KiroEvent(type="usage", usage={"tokens": 5}),
+        ]
+        out = await _collect_events(_strip_echoed_filler(_events_agen(events)))
+        assert [e.type for e in out] == ["content", "content", "usage"]
+        assert out[0].content == "Hello"
+
+    @pytest.mark.asyncio
+    async def test_passes_through_content_after_tool_call(self):
+        """Text emitted after a tool call is preserved; only the leading filler is dropped."""
+        events = [
+            KiroEvent(type="content", content="."),
+            KiroEvent(type="tool_use", tool_use={"id": "c1", "name": "read"}),
+            KiroEvent(type="content", content="Done."),
+        ]
+        out = await _collect_events(_strip_echoed_filler(_events_agen(events)))
+        assert [e.type for e in out] == ["tool_use", "content"]
+        assert out[1].content == "Done."
 
 
 # ==================================================================================================

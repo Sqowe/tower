@@ -1428,21 +1428,22 @@ def build_kiro_history(messages: List[UnifiedMessage], model_id: str) -> List[Di
             
         elif msg.role == "assistant":
             content = extract_text_content(msg.content)
-            
-            # Fallback for empty content - Kiro API requires a non-empty content string,
-            # even when the assistant turn is purely a tool call (toolUses carries the action,
-            # and is preserved separately below). Use the minimal "." filler so the model is
-            # not fed descriptive text it could misread or echo back.
+
+            # Fallback for empty content - Kiro rejects an assistantResponseMessage without a
+            # non-empty `content` string (omitting it returns HTTP 500), even when the turn is
+            # purely a tool call. So we always send the minimal "." filler here; the response-
+            # side _strip_echoed_filler() removes any "." the model then echoes before its own
+            # tool calls. (Omitting content was tried and Kiro 500s — see EMPTY_CONTENT_PLACEHOLDER.)
             if not content:
                 content = EMPTY_CONTENT_PLACEHOLDER
 
             assistant_response = {"content": content}
-            
+
             # Process tool_calls
             tool_uses = extract_tool_uses_from_message(msg.content, msg.tool_calls)
             if tool_uses:
                 assistant_response["toolUses"] = tool_uses
-            
+
             history.append({"assistantResponseMessage": assistant_response})
     
     return history

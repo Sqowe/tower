@@ -121,19 +121,110 @@ async def parse_kiro_stream(
     enable_thinking_parser: bool = True
 ) -> AsyncGenerator[KiroEvent, None]:
     """
-    Parses Kiro SSE stream and yields unified events.
-    
-    This is the core parsing function that converts Kiro's AWS SSE format
-    into unified KiroEvent objects that can be formatted for any API.
-    
+    Parses Kiro SSE stream and yields unified events, with echoed-filler suppression.
+
+    Thin wrapper over _parse_kiro_stream_raw() that pipes events through
+    _strip_echoed_filler(), so a lone "." the model echoes before tool calls never
+    reaches the client. All callers (both adapters + the non-streaming collector) go
+    through here, so they all inherit the suppression.
+
     Args:
         response: HTTP response with data stream
         first_token_timeout: First token wait timeout (seconds)
         enable_thinking_parser: Whether to enable thinking block parsing
-    
+
     Yields:
         KiroEvent objects representing stream events
-    
+
+    Raises:
+        FirstTokenTimeoutError: If first token not received within timeout
+    """
+    async for event in _strip_echoed_filler(
+        _parse_kiro_stream_raw(response, first_token_timeout, enable_thinking_parser)
+    ):
+        yield event
+
+
+async def _strip_echoed_filler(
+    events: AsyncGenerator[KiroEvent, None]
+) -> AsyncGenerator[KiroEvent, None]:
+    """
+    Suppresses a leading run of filler-only ("."/whitespace) content when the turn also
+    contains a tool call.
+
+    Why: to satisfy Kiro's non-empty-content requirement, empty turns are sent with
+    content = EMPTY_CONTENT_PLACEHOLDER (".") in the request history. When every tool-call
+    turn carries ".", the model learns the pattern and echoes a lone "." as its own text
+    before each tool call — which would surface as visible assistant output in the client.
+
+    Rule: buffer leading content while it is only dots/whitespace. Flush it verbatim the
+    moment any real character arrives (so legitimate text starting with "." — e.g.
+    ".gitignore" — is preserved). If a tool_use event arrives while only filler is buffered,
+    drop the filler (it was the echo). If the stream ends with only filler buffered and no
+    tool_use was seen, flush it (a genuine, if odd, dots-only reply). Once real content is
+    emitted, everything passes through untouched, including text after a tool call.
+    """
+    _FILLER_CHARS = set(". \t\n\r")
+
+    held = []          # buffered leading content events, filler-only so far
+    held_text = ""
+    decided = False    # True once real content is emitted or the buffer is resolved
+
+    async for event in events:
+        if not decided and event.type == "content" and event.content:
+            held.append(event)
+            held_text += event.content
+            if all(ch in _FILLER_CHARS for ch in held_text):
+                logger.info(f"[filler-debug] buffering filler-only content: {held_text!r}")  # TEMP diagnostic
+                continue  # still filler-only — keep buffering
+            # Real content appeared — flush the buffer and stop intercepting.
+            if len(held) > 1 or held_text != event.content:
+                logger.info(f"[filler-debug] real content after filler -> flushing {held_text!r}")  # TEMP diagnostic
+            for held_event in held:
+                yield held_event
+            held = []
+            decided = True
+            continue
+
+        if not decided and event.type == "tool_use":
+            # Tool call for a turn whose only text so far is filler → drop the echoed "."
+            if held:
+                logger.info(f"[filler-debug] tool_use after filler -> DROPPING {held_text!r}")  # TEMP diagnostic
+            else:
+                logger.info("[filler-debug] tool_use with no buffered filler")  # TEMP diagnostic
+            held = []
+            decided = True
+            yield event
+            continue
+
+        yield event
+
+    # Stream ended with only filler buffered and no tool_use — genuine dots-only reply.
+    if held and not decided:
+        logger.info(f"[filler-debug] stream end, no tool_use -> keeping filler {held_text!r}")  # TEMP diagnostic
+        for held_event in held:
+            yield held_event
+
+
+async def _parse_kiro_stream_raw(
+    response: httpx.Response,
+    first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
+    enable_thinking_parser: bool = True
+) -> AsyncGenerator[KiroEvent, None]:
+    """
+    Parses Kiro SSE stream and yields unified events (no filler suppression).
+
+    This is the core parsing function that converts Kiro's AWS SSE format
+    into unified KiroEvent objects that can be formatted for any API.
+
+    Args:
+        response: HTTP response with data stream
+        first_token_timeout: First token wait timeout (seconds)
+        enable_thinking_parser: Whether to enable thinking block parsing
+
+    Yields:
+        KiroEvent objects representing stream events
+
     Raises:
         FirstTokenTimeoutError: If first token not received within timeout
     """

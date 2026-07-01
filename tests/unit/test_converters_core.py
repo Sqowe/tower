@@ -3906,7 +3906,35 @@ class TestBuildKiroHistory:
         print(f"Content: '{result[0]['assistantResponseMessage']['content']}'")
         print("Checking that '.' placeholder is added...")
         assert result[0]["assistantResponseMessage"]["content"] == "."
-    
+
+    def test_keeps_filler_content_for_assistant_tool_call_turn(self):
+        """
+        What it does: Verifies an assistant turn with tool calls but no text keeps the "." filler.
+        Purpose: Kiro rejects an assistantResponseMessage without non-empty content (HTTP 500),
+                 even for tool-call-only turns, so "." must be sent. The response-side
+                 _strip_echoed_filler() removes any "." the model then echoes back.
+        """
+        print("Setup: Assistant message with empty content + tool_calls...")
+        messages = [UnifiedMessage(
+            role="assistant",
+            content="",
+            tool_calls=[{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "read", "arguments": "{}"}
+            }]
+        )]
+
+        print("Action: Building history...")
+        result = build_kiro_history(messages, "claude-sonnet-4")
+
+        print(f"Result: {result}")
+        assistant_msg = result[0]["assistantResponseMessage"]
+        print("Checking that '.' filler content is present (Kiro requires it)...")
+        assert assistant_msg["content"] == "."
+        print("Checking that toolUses are preserved...")
+        assert "toolUses" in assistant_msg
+
     def test_adds_empty_placeholder_for_none_user_content(self):
         """
         What it does: Verifies that "." placeholder is added for user messages with None content.
