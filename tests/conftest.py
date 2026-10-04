@@ -11,7 +11,7 @@ import asyncio
 import json
 import pytest
 import time
-from typing import AsyncGenerator, Dict, Any, List
+from typing import AsyncGenerator, Dict, Any, List, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from datetime import datetime, timezone
 
@@ -100,6 +100,26 @@ def setup_test_environment(tmp_path_factory):
     kiro.config.ACCOUNTS_STATE_FILE = original_state_file
     
     print("🧹 Test environment cleaned up")
+
+
+@pytest.fixture(autouse=True)
+def reset_reasoning_capabilities(monkeypatch):
+    """
+    Resets what the gateway has learned about native reasoning before every test.
+
+    The registry in kiro.reasoning is process-wide: a test that makes it learn something
+    (a model marked unsupported, an effort list recorded) would otherwise change the
+    behaviour of every test that runs after it. Native reasoning settings are also pinned
+    to their defaults, so the developer's own .env cannot change test results.
+    """
+    import kiro.reasoning
+    from kiro.config import DEFAULT_NATIVE_REASONING_MODELS
+
+    monkeypatch.setattr("kiro.reasoning.NATIVE_REASONING_ENABLED", True)
+    monkeypatch.setattr("kiro.reasoning.NATIVE_REASONING_DISPLAY", "summarized")
+    kiro.reasoning.reasoning_capabilities.reset(DEFAULT_NATIVE_REASONING_MODELS)
+    yield
+    kiro.reasoning.reasoning_capabilities.reset(DEFAULT_NATIVE_REASONING_MODELS)
 
 
 @pytest.fixture
@@ -928,6 +948,96 @@ def create_kiro_usage_chunk(usage: float) -> bytes:
 def create_kiro_context_usage_chunk(percentage: float) -> bytes:
     """Utility for creating a Kiro SSE chunk with context usage."""
     return f'{{"contextUsagePercentage":{percentage}}}'.encode()
+
+
+def create_kiro_event_frame(
+    event_type: str,
+    payload: Any,
+    message_type: str = "event",
+) -> bytes:
+    """
+    Utility for creating one frame of a real Kiro response (AWS event stream format).
+
+    A frame is: total length (4 bytes), headers length (4 bytes), CRC32 of those 8 bytes,
+    headers, payload, CRC32 of everything before it. Each header is: name length (1 byte),
+    name, value type (7 = string), value length (2 bytes), value.
+
+    Args:
+        event_type: Value of the `:event-type` header (`:exception-type` for exceptions)
+        payload: JSON-serialisable payload, or raw bytes
+        message_type: "event" or "exception"
+
+    Returns:
+        The frame as bytes, exactly as Kiro puts it on the wire
+    """
+    import struct
+    import zlib
+
+    def header(name: str, value: str) -> bytes:
+        name_bytes, value_bytes = name.encode(), value.encode()
+        return bytes([len(name_bytes)]) + name_bytes + b"\x07" + struct.pack(">H", len(value_bytes)) + value_bytes
+
+    type_header = ":exception-type" if message_type == "exception" else ":event-type"
+    headers = (
+        header(type_header, event_type)
+        + header(":content-type", "application/json")
+        + header(":message-type", message_type)
+    )
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    total_length = 12 + len(headers) + len(body) + 4
+    prelude = struct.pack(">II", total_length, len(headers))
+    prelude += struct.pack(">I", zlib.crc32(prelude))
+    message = prelude + headers + body
+    return message + struct.pack(">I", zlib.crc32(message))
+
+
+def create_kiro_content_frame(content: str) -> bytes:
+    """Utility for creating a framed Kiro text event."""
+    return create_kiro_event_frame("assistantResponseEvent", {"content": content})
+
+
+def create_kiro_reasoning_frame(text: str) -> bytes:
+    """Utility for creating a framed Kiro reasoning text event."""
+    return create_kiro_event_frame("reasoningContentEvent", {"text": text})
+
+
+def create_kiro_reasoning_signature_frame(signature: str) -> bytes:
+    """Utility for creating a framed Kiro reasoning signature event."""
+    return create_kiro_event_frame("reasoningContentEvent", {"signature": signature})
+
+
+def create_kiro_metadata_frame(
+    stop_reason: str,
+    refusal_category: Optional[str] = None,
+    refusal_explanation: str = "The selected model cannot continue this conversation.",
+) -> bytes:
+    """Utility for creating a framed Kiro metadata event (stop reason, optional refusal)."""
+    payload: Dict[str, Any] = {}
+    if refusal_category is not None:
+        payload["stopDetails"] = {
+            "refusal": {"category": refusal_category, "explanation": refusal_explanation}
+        }
+    payload["stopReason"] = stop_reason
+    return create_kiro_event_frame("metadataEvent", payload)
+
+
+def create_kiro_context_usage_frame(percentage: float) -> bytes:
+    """Utility for creating a framed Kiro context usage event."""
+    return create_kiro_event_frame("contextUsageEvent", {"contextUsagePercentage": percentage})
+
+
+def create_kiro_metering_frame(usage: float) -> bytes:
+    """Utility for creating a framed Kiro metering event."""
+    return create_kiro_event_frame("meteringEvent", {"unit": "credit", "unitPlural": "credits", "usage": usage})
+
+
+def create_kiro_tool_frames(name: str, tool_id: str, arguments: str) -> bytes:
+    """Utility for creating the framed events of one complete Kiro tool call."""
+    return (
+        create_kiro_event_frame("toolUseEvent", {"name": name, "toolUseId": tool_id})
+        + create_kiro_event_frame("toolUseEvent", {"input": arguments, "name": name, "toolUseId": tool_id})
+        + create_kiro_event_frame("toolUseEvent", {"name": name, "stop": True, "toolUseId": tool_id})
+    )
 
 
 # =============================================================================

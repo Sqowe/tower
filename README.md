@@ -55,7 +55,7 @@ Made with ❤️ by [@Jwadow](https://github.com/jwadow)
 | 🔌 **Anthropic-compatible API** | Native `/v1/messages` endpoint |
 | 🔀 **Multi-Account Support** | Intelligent failover between multiple accounts |
 | 🌐 **VPN/Proxy Support** | HTTP/SOCKS5 proxy for restricted networks |
-| 🧠 **Extended Thinking** | Reasoning is exclusive to our project |
+| 🧠 **Extended Thinking** | Reasoning levels passed to Kiro natively; the model's reasoning returned to the client ([how it works](docs/en/REASONING.md)) |
 | 👁️ **Vision Support** | Send images to model |
 | 🔍 **Web Search** | Search the web for current information |
 | 🛠️ **Tool Calling** | Supports function calling |

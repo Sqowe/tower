@@ -1114,3 +1114,44 @@ class TestReasoningEffort:
         except ValidationError as e:
             print(f"Correctly raised ValidationError: {e}")
             assert "reasoning_effort" in str(e).lower()
+
+
+# ==================================================================================================
+# reasoning_effort values
+# ==================================================================================================
+
+from kiro.models_openai import ChatCompletionRequest as _ChatCompletionRequest
+
+
+class TestChatCompletionRequestReasoningEffort:
+    """Tests for the reasoning_effort field."""
+    
+    @pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    def test_accepts_every_level(self, effort):
+        """
+        What it does: Validates each reasoning_effort value.
+        Purpose: "max" is the top effort of Claude models; the pi SDK sends it.
+        """
+        request = _ChatCompletionRequest(
+            model="claude-opus-5", messages=[{"role": "user", "content": "Hi"}], reasoning_effort=effort
+        )
+        assert request.reasoning_effort == effort
+    
+    @pytest.mark.parametrize("effort", ["ultra", "MAX", "Max", "", "off", 3, True])
+    def test_rejects_anything_else(self, effort):
+        """
+        What it does: Verifies other values are rejected.
+        Purpose: The field stays a closed list.
+        """
+        with pytest.raises(ValidationError):
+            _ChatCompletionRequest(
+                model="claude-opus-5", messages=[{"role": "user", "content": "Hi"}], reasoning_effort=effort
+            )
+    
+    def test_defaults_to_none(self):
+        """
+        What it does: Verifies the field is absent by default.
+        Purpose: "Not specified" must stay distinguishable from every level.
+        """
+        request = _ChatCompletionRequest(model="claude-opus-5", messages=[{"role": "user", "content": "Hi"}])
+        assert request.reasoning_effort is None

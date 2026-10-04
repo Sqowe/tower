@@ -416,6 +416,63 @@ def _warn_timeout_configuration():
         print(warning_text, file=sys.stderr)
 
 # ==================================================================================================
+# Native Reasoning Settings (Kiro's own thinking controls)
+# ==================================================================================================
+
+# Pass the client's reasoning settings to Kiro natively and return Kiro's own reasoning.
+#
+# Kiro controls a model's thinking through the `additionalModelRequestFields` object of the
+# generateAssistantResponse request - the same field the Kiro IDE uses:
+#   {"thinking": {"type": "adaptive" | "disabled", "display": "summarized" | "omitted"},
+#    "output_config": {"effort": "low" | "medium" | "high" | "xhigh" | "max"}}
+#
+# When enabled, the gateway maps the client's setting (OpenAI `reasoning_effort`, Anthropic
+# `thinking` / `output_config.effort`) onto that object, and reads the model's reasoning from
+# the `reasoningContentEvent` frames of the response.
+#
+# Default: true. Set to false to never send `additionalModelRequestFields`.
+_NATIVE_REASONING_RAW: str = os.getenv("NATIVE_REASONING", "").lower()
+NATIVE_REASONING_ENABLED: bool = _NATIVE_REASONING_RAW not in ("false", "0", "no", "disabled", "off")
+
+# What to ask Kiro for when the client wants reasoning but did not say whether its text
+# should be returned (OpenAI clients cannot say it at all):
+# - "summarized": Kiro returns a readable summary of the reasoning (shown to the client)
+# - "omitted": the model still thinks, but only a signature comes back - nothing to show
+#
+# An explicit `thinking.display` from an Anthropic client always wins over this default.
+# Default: "summarized"
+_NATIVE_REASONING_DISPLAY_RAW: str = os.getenv("NATIVE_REASONING_DISPLAY", "summarized").lower()
+if _NATIVE_REASONING_DISPLAY_RAW in ("summarized", "omitted"):
+    NATIVE_REASONING_DISPLAY: str = _NATIVE_REASONING_DISPLAY_RAW
+else:
+    NATIVE_REASONING_DISPLAY: str = "summarized"
+
+# Models known to accept native reasoning settings.
+#
+# This list is only a starting point: it lets the gateway skip fake reasoning for these models
+# from the very first request. Everything else is learned at run time from Kiro's own answers -
+# a model that rejects `additionalModelRequestFields` is remembered as unsupported, and one
+# that accepts it is remembered as supported, whatever this list says.
+#
+# Verified against Kiro on 2026-10-04. Override with a comma-separated NATIVE_REASONING_MODELS.
+DEFAULT_NATIVE_REASONING_MODELS: List[str] = [
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-opus-4.8",
+    "claude-opus-4.7",
+    "claude-opus-4.6",
+    "claude-sonnet-4.6",
+]
+_NATIVE_REASONING_MODELS_RAW: Optional[str] = os.getenv("NATIVE_REASONING_MODELS")
+if _NATIVE_REASONING_MODELS_RAW is None:
+    NATIVE_REASONING_MODELS: List[str] = list(DEFAULT_NATIVE_REASONING_MODELS)
+else:
+    NATIVE_REASONING_MODELS: List[str] = [
+        name.strip() for name in _NATIVE_REASONING_MODELS_RAW.split(",") if name.strip()
+    ]
+
+
+# ==================================================================================================
 # Fake Reasoning Settings (Extended Thinking via Tag Injection)
 # ==================================================================================================
 

@@ -24,7 +24,8 @@ This module is an adapter layer that converts Anthropic-specific formats
 to the unified format used by converters_core.py.
 """
 
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
 
@@ -43,6 +44,216 @@ from kiro.converters_core import (
     extract_text_content,
     extract_images_from_content,
 )
+from kiro.reasoning import reasoning_from_anthropic
+
+
+# ==================================================================================================
+# System-role Messages Inside the Conversation
+# ==================================================================================================
+
+# Kinds of mid-conversation tool change blocks
+TOOL_ADDITION = "tool_addition"
+TOOL_REMOVAL = "tool_removal"
+
+
+@dataclass
+class ConversationDirectives:
+    """
+    What the system-role messages of a conversation say, separated from the conversation.
+
+    Attributes:
+        messages: The conversation with every system-role message resolved: instructions
+            turned into user-turn text, everything else removed
+        leading_system_text: Text of system messages that precede the first turn
+            (belongs to the system prompt)
+        efforts: Reasoning efforts set by effort-only system messages, in message order
+        tool_changes: Tool changes as (kind, tool name) pairs, in message order
+    """
+    messages: List[AnthropicMessage] = field(default_factory=list)
+    leading_system_text: str = ""
+    efforts: List[str] = field(default_factory=list)
+    tool_changes: List[Tuple[str, str]] = field(default_factory=list)
+
+
+def _block_field(block: Any, name: str) -> Any:
+    """
+    Reads a field from a content block that may be a dict or a Pydantic model.
+
+    Args:
+        block: Content block
+        name: Field name
+
+    Returns:
+        Field value or None
+    """
+    if isinstance(block, dict):
+        return block.get(name)
+    return getattr(block, name, None)
+
+
+def format_system_reminder(text: str) -> str:
+    """
+    Wraps a mid-conversation system instruction for delivery inside a user turn.
+
+    Kiro has no system role inside the conversation, so the instruction travels as text.
+    The `<system-reminder>` wrapper is the form Anthropic documents for models without
+    system-role support: it tells the model the text comes from the operator, not from
+    the person typing.
+
+    Args:
+        text: Instruction text
+
+    Returns:
+        Wrapped text
+    """
+    return f"<system-reminder>\n{text}\n</system-reminder>"
+
+
+def resolve_system_messages(messages: List[AnthropicMessage]) -> ConversationDirectives:
+    """
+    Resolves the system-role messages of an Anthropic conversation.
+
+    The Anthropic API accepts system-role messages inside `messages` on newer models, and
+    clients use them for three different things. Kiro has none of them, so each is mapped:
+
+    - Reasoning effort (`output_config.effort`, usually with empty content): collected.
+      It is a request setting, not part of the conversation.
+    - Tool changes (`tool_addition` / `tool_removal` blocks): collected, and applied to
+      the tool list by resolve_active_tools().
+    - Instruction text: kept where it is in the conversation, as user-turn text wrapped
+      by format_system_reminder(). The order of instructions is preserved - an update
+      issued at turn 5 stays at turn 5. Text that precedes the first turn is part of the
+      system prompt instead.
+
+    Args:
+        messages: Messages of the request
+
+    Returns:
+        ConversationDirectives with the resolved conversation and the collected settings
+    """
+    directives = ConversationDirectives()
+    leading_parts: List[str] = []
+    conversation_started = False
+
+    for msg in messages:
+        if msg.role != "system":
+            conversation_started = True
+            directives.messages.append(msg)
+            continue
+
+        output_config = msg.output_config
+        if isinstance(output_config, dict) and output_config.get("effort") is not None:
+            directives.efforts.append(output_config["effort"])
+
+        if isinstance(msg.content, list):
+            for block in msg.content:
+                block_type = _block_field(block, "type")
+                if block_type in (TOOL_ADDITION, TOOL_REMOVAL):
+                    tool_ref = _block_field(block, "tool")
+                    tool_name = tool_ref.get("name") if isinstance(tool_ref, dict) else None
+                    if tool_name:
+                        directives.tool_changes.append((block_type, tool_name))
+
+        text = convert_anthropic_content_to_text(msg.content).strip()
+        if not text:
+            continue
+
+        if conversation_started:
+            directives.messages.append(
+                AnthropicMessage(role="user", content=format_system_reminder(text))
+            )
+        else:
+            leading_parts.append(text)
+
+    directives.leading_system_text = "\n\n".join(leading_parts)
+
+    system_count = len(messages) - len([m for m in messages if m.role != "system"])
+    if system_count:
+        logger.debug(
+            f"Resolved {system_count} system-role message(s): "
+            f"efforts={directives.efforts}, tool_changes={len(directives.tool_changes)}, "
+            f"leading_text={len(directives.leading_system_text)} chars"
+        )
+
+    return directives
+
+
+def _has_tool_search(tools: List[Any]) -> bool:
+    """
+    Tells whether a tool list contains a tool search tool.
+
+    A tool search tool lets the model load deferred tools on its own, by searching for
+    them (server-side `tool_search_tool_*`, or a client tool such as Claude Code's
+    ToolSearch). The gateway cannot run a search, so with such a tool present every
+    deferred tool stays visible.
+
+    Args:
+        tools: Tools of the request
+
+    Returns:
+        True if a tool search tool is declared
+    """
+    for tool in tools:
+        tool_type = _block_field(tool, "type") or ""
+        tool_name = _block_field(tool, "name") or ""
+        normalized = f"{tool_type} {tool_name}".lower().replace("_", "").replace("-", "")
+        if "toolsearch" in normalized:
+            return True
+    return False
+
+
+def resolve_active_tools(
+    tools: Optional[List[AnthropicTool]],
+    tool_changes: List[Tuple[str, str]],
+) -> Optional[List[AnthropicTool]]:
+    """
+    Works out which tools the model has at the end of the conversation.
+
+    With mid-conversation tool changes the request declares every tool that ever
+    existed, and the conversation says which of them are available. Kiro takes one
+    tool list per request, so that list has to be the current state:
+
+    - A tool withdrawn by `tool_removal` (and not added back later) is left out.
+    - A deferred tool (`defer_loading: true`) is left out until a `tool_addition`
+      names it - unless the request has a tool search tool, which could load any
+      deferred tool; then all of them stay.
+    - Every other tool stays.
+
+    Args:
+        tools: Tools declared in the request (or None)
+        tool_changes: (kind, tool name) pairs from resolve_system_messages(), in order
+
+    Returns:
+        Tools available to the model, in their declared order (None if the request has none)
+    """
+    if not tools:
+        return tools
+
+    # The last change for a tool wins
+    final_change: Dict[str, str] = {}
+    for kind, tool_name in tool_changes:
+        final_change[tool_name] = kind
+
+    searchable = _has_tool_search(tools)
+    active: List[AnthropicTool] = []
+    hidden: List[str] = []
+
+    for tool in tools:
+        name = _block_field(tool, "name") or ""
+        change = final_change.get(name)
+        deferred = bool(_block_field(tool, "defer_loading"))
+
+        if change == TOOL_REMOVAL:
+            hidden.append(name)
+        elif deferred and change != TOOL_ADDITION and not searchable:
+            hidden.append(name)
+        else:
+            active.append(tool)
+
+    if hidden:
+        logger.debug(f"Tools not available at this point of the conversation: {hidden}")
+
+    return active
 
 
 def convert_anthropic_content_to_text(content: Any) -> str:
@@ -200,8 +411,6 @@ def extract_images_from_tool_results(content: Any) -> List[Dict[str, Any]]:
         logger.debug(f"Extracted {len(images)} image(s) from tool_result content")
 
     return images
-
-    return tool_results
 
 
 def extract_tool_uses_from_anthropic_content(content: Any) -> List[Dict[str, Any]]:
@@ -450,22 +659,36 @@ def anthropic_to_kiro(
     Raises:
         ValueError: If there are no messages to send
     """
-    # Convert messages to unified format
-    unified_messages = convert_anthropic_messages(request.messages)
+    # Resolve system-role messages inside the conversation: they carry instructions,
+    # reasoning effort and tool changes, none of which Kiro has a place for in a turn
+    directives = resolve_system_messages(request.messages)
 
-    # Convert tools to unified format
-    unified_tools = convert_anthropic_tools(request.tools)
+    # Convert messages to unified format
+    unified_messages = convert_anthropic_messages(directives.messages)
+
+    # Convert the tools available at this point of the conversation to unified format
+    unified_tools = convert_anthropic_tools(
+        resolve_active_tools(request.tools, directives.tool_changes)
+    )
 
     # System prompt is already separate in Anthropic format!
     # It can be a string or list of content blocks (for prompt caching)
     system_prompt = extract_system_prompt(request.system)
+    if directives.leading_system_text:
+        system_prompt = (
+            f"{system_prompt}\n\n{directives.leading_system_text}"
+            if system_prompt else directives.leading_system_text
+        )
 
     # Get model ID for Kiro API (normalizes + resolves hidden models)
     # Pass-through principle: we normalize and send to Kiro, Kiro decides if valid
     model_id = get_model_id_for_kiro(request.model, HIDDEN_MODELS)
 
-    # Extract thinking configuration from thinking parameter
+    # Extract fake reasoning configuration from thinking parameter
     thinking_config = extract_thinking_config_from_anthropic(request)
+
+    # The same setting in Kiro's own vocabulary, for native reasoning
+    reasoning = reasoning_from_anthropic(request.thinking, request.output_config, directives.efforts)
 
     logger.debug(
         f"Converting Anthropic request: model={request.model} -> {model_id}, "
@@ -483,6 +706,7 @@ def anthropic_to_kiro(
         conversation_id=conversation_id,
         profile_arn=profile_arn,
         thinking_config=thinking_config,
+        reasoning=reasoning,
     )
 
     return result.payload

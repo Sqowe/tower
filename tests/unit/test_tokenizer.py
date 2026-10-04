@@ -1057,3 +1057,98 @@ class TestTokenizerIntegration:
         assert len(set(results)) == 1, "Results should be consistent"
     
     
+
+
+# ==================================================================================================
+# Reasoning blocks and system-role messages in token estimates
+# ==================================================================================================
+
+class TestCountMessageTokensReasoningBlocks:
+    """Tests for how replayed reasoning blocks and system-role messages are counted."""
+    
+    def test_thinking_block_costs_nothing(self):
+        """
+        What it does: Compares an assistant message with and without a replayed thinking block.
+        Purpose: Reasoning blocks are not sent to Kiro, so they must not be counted as input.
+                 A real signature runs to hundreds of characters; counting it on every turn
+                 would make clients compact their conversations far too early.
+        """
+        plain = [{"role": "assistant", "content": [{"type": "text", "text": "381"}]}]
+        with_thinking = [{"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "Counting multiples of 3 and 7. " * 30, "signature": "S" * 900},
+            {"type": "text", "text": "381"},
+        ]}]
+        
+        plain_tokens = count_message_tokens(plain, apply_claude_correction=False)
+        thinking_tokens = count_message_tokens(with_thinking, apply_claude_correction=False)
+        
+        print(f"plain={plain_tokens}, with thinking={thinking_tokens}")
+        assert thinking_tokens == plain_tokens
+    
+    def test_redacted_thinking_block_costs_nothing(self):
+        """
+        What it does: Verifies a redacted_thinking block adds nothing to the estimate.
+        Purpose: Same reason - it never reaches Kiro.
+        """
+        plain = [{"role": "assistant", "content": [{"type": "text", "text": "ok"}]}]
+        with_redacted = [{"role": "assistant", "content": [
+            {"type": "redacted_thinking", "data": "X" * 2000},
+            {"type": "text", "text": "ok"},
+        ]}]
+        
+        assert count_message_tokens(with_redacted, apply_claude_correction=False) == \
+            count_message_tokens(plain, apply_claude_correction=False)
+    
+    def test_text_next_to_thinking_is_still_counted(self):
+        """
+        What it does: Verifies blocks after a thinking block are still counted.
+        Purpose: Skipping the reasoning block must not skip the rest of the message.
+        """
+        short = [{"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "x", "signature": "s"},
+            {"type": "text", "text": "a"},
+        ]}]
+        long = [{"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "x", "signature": "s"},
+            {"type": "text", "text": "a much longer answer with many more words in it " * 5},
+        ]}]
+        
+        assert count_message_tokens(long, apply_claude_correction=False) > \
+            count_message_tokens(short, apply_claude_correction=False)
+    
+    def test_effort_only_system_message_is_nearly_free(self):
+        """
+        What it does: Counts an effort-only system message.
+        Purpose: It is a setting, not text; its cost must be the per-message overhead only.
+        """
+        tokens = count_message_tokens(
+            [{"role": "system", "content": [], "output_config": {"effort": "high"}}],
+            apply_claude_correction=False,
+        )
+        bare = count_message_tokens([{"role": "system", "content": []}], apply_claude_correction=False)
+        
+        print(f"tokens={tokens}, bare={bare}")
+        assert tokens == bare
+        assert 0 < tokens <= 10
+    
+    def test_message_field_output_config_none_does_not_change_count(self):
+        """
+        What it does: Compares a message with and without an `output_config: None` key.
+        Purpose: Every message now carries that key after model_dump(); it must not count.
+        """
+        without = [{"role": "user", "content": "Hello there"}]
+        with_key = [{"role": "user", "content": "Hello there", "output_config": None}]
+        
+        assert count_message_tokens(with_key, apply_claude_correction=False) == \
+            count_message_tokens(without, apply_claude_correction=False)
+    
+    def test_system_message_text_is_counted(self):
+        """
+        What it does: Verifies instruction text in a system-role message is counted.
+        Purpose: That text is sent to Kiro (inside a user turn), so it is real input.
+        """
+        empty = [{"role": "system", "content": []}]
+        with_text = [{"role": "system", "content": [{"type": "text", "text": "Answer in exactly one line. " * 10}]}]
+        
+        assert count_message_tokens(with_text, apply_claude_correction=False) > \
+            count_message_tokens(empty, apply_claude_correction=False)

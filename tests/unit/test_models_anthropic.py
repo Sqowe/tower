@@ -1757,3 +1757,223 @@ class TestThinkingParameter:
         print(f"Comparing thinking: got={request.thinking}")
         assert request.thinking is not None
         assert request.thinking["type"] == "disabled"
+
+
+# ==================================================================================================
+# System-role messages, tool changes and reasoning settings
+# ==================================================================================================
+
+from kiro.models_anthropic import (
+    AnthropicMessage as _AnthropicMessage,
+    AnthropicMessagesRequest as _AnthropicMessagesRequest,
+    AnthropicTool as _AnthropicTool,
+    RedactedThinkingContentBlock,
+    ToolChangeContentBlock,
+)
+
+
+class TestAnthropicMessageSystemRole:
+    """Tests for system-role messages inside the conversation."""
+    
+    def test_effort_only_system_message(self):
+        """
+        What it does: Validates the effort-only system message the pi SDK sends.
+        Purpose: Empty content plus output_config must be a valid message.
+        """
+        message = _AnthropicMessage(role="system", content=[], output_config={"effort": "high"})
+        
+        print(f"Message: {message}")
+        assert message.role == "system"
+        assert message.content == []
+        assert message.output_config == {"effort": "high"}
+    
+    def test_system_message_with_text(self):
+        """
+        What it does: Validates a system message with instruction text.
+        Purpose: Both string and block content must be accepted.
+        """
+        assert _AnthropicMessage(role="system", content="Terse mode.").content == "Terse mode."
+        blocks = _AnthropicMessage(role="system", content=[{"type": "text", "text": "Terse mode."}])
+        assert blocks.content[0].text == "Terse mode."
+    
+    def test_output_config_defaults_to_none(self):
+        """
+        What it does: Verifies ordinary messages have no output_config.
+        Purpose: The new field must not appear where the client did not send it.
+        """
+        assert _AnthropicMessage(role="user", content="Hi").output_config is None
+    
+    @pytest.mark.parametrize("role", ["tool", "developer", "function", "", "SYSTEM", "System"])
+    def test_other_roles_are_still_rejected(self, role):
+        """
+        What it does: Verifies roles the Anthropic API does not have are rejected.
+        Purpose: Accepting "system" must not loosen validation further.
+        """
+        with pytest.raises(ValidationError):
+            _AnthropicMessage(role=role, content="Hi")
+    
+    def test_output_config_must_be_an_object(self):
+        """
+        What it does: Verifies a non-object output_config is rejected.
+        Purpose: Garbage in a known field must fail validation, not reach the converter.
+        """
+        with pytest.raises(ValidationError):
+            _AnthropicMessage(role="system", content=[], output_config="high")
+
+
+class TestToolChangeContentBlock:
+    """Tests for tool_addition / tool_removal blocks."""
+    
+    @pytest.mark.parametrize("kind", ["tool_addition", "tool_removal"])
+    def test_valid_block(self, kind):
+        """
+        What it does: Validates a tool change block as the pi SDK sends it.
+        Purpose: Ensure both kinds are accepted with their tool reference.
+        """
+        block = ToolChangeContentBlock(type=kind, tool={"type": "tool_reference", "name": "web_fetch"})
+        assert block.type == kind
+        assert block.tool["name"] == "web_fetch"
+    
+    def test_inside_system_message_is_parsed_as_tool_change(self):
+        """
+        What it does: Verifies the block is recognised inside a message's content union.
+        Purpose: The converter relies on the block type surviving validation.
+        """
+        message = _AnthropicMessage(role="system", content=[
+            {"type": "text", "text": "Tools changed."},
+            {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "a"}},
+            {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "b"}},
+        ])
+        
+        print(f"Blocks: {[type(b).__name__ for b in message.content]}")
+        assert [b.type for b in message.content] == ["text", "tool_addition", "tool_removal"]
+        assert isinstance(message.content[1], ToolChangeContentBlock)
+    
+    def test_missing_tool_is_rejected(self):
+        """
+        What it does: Verifies a tool change block without a tool reference is rejected.
+        Purpose: A change that names no tool cannot be applied.
+        """
+        with pytest.raises(ValidationError):
+            _AnthropicMessage(role="system", content=[{"type": "tool_addition"}])
+    
+    def test_unknown_block_type_is_still_rejected(self):
+        """
+        What it does: Verifies a block type the gateway does not know is rejected.
+        Purpose: Unknown blocks must fail loudly at validation, not be dropped silently.
+        """
+        with pytest.raises(ValidationError):
+            _AnthropicMessage(role="system", content=[{"type": "tool_mutation", "tool": {"name": "a"}}])
+
+
+class TestRedactedThinkingContentBlock:
+    """Tests for redacted_thinking blocks."""
+    
+    def test_accepted_in_assistant_history(self):
+        """
+        What it does: Validates an assistant message carrying a redacted_thinking block.
+        Purpose: A conversation carried over from the Anthropic API replays such blocks;
+                 the request must not be rejected because of them.
+        """
+        message = _AnthropicMessage(role="assistant", content=[
+            {"type": "redacted_thinking", "data": "opaque=="},
+            {"type": "text", "text": "Answer"},
+        ])
+        
+        assert isinstance(message.content[0], RedactedThinkingContentBlock)
+        assert message.content[0].data == "opaque=="
+    
+    def test_thinking_block_with_signature_still_parses(self):
+        """
+        What it does: Validates a replayed thinking block with a real signature.
+        Purpose: The gateway now returns Kiro's signature; clients send it back.
+        """
+        message = _AnthropicMessage(role="assistant", content=[
+            {"type": "thinking", "thinking": "Counting.", "signature": "KIRO_SIG=="},
+        ])
+        assert message.content[0].signature == "KIRO_SIG=="
+
+
+class TestAnthropicToolDeferLoading:
+    """Tests for deferred tools."""
+    
+    def test_defer_loading_defaults_to_none(self):
+        """
+        What it does: Verifies a normal tool is not deferred.
+        Purpose: Existing tools must be unaffected by the new field.
+        """
+        tool = _AnthropicTool(name="read", input_schema={"type": "object"})
+        assert tool.defer_loading is None
+    
+    def test_pi_placeholder_tool_validates(self):
+        """
+        What it does: Validates the placeholder tool the pi SDK declares for deferred tools.
+        Purpose: This exact declaration is part of every pi request that uses tool changes.
+        """
+        tool = _AnthropicTool(
+            name="__pi_deferred_placeholder__",
+            description="Reserved placeholder. Never available. Never call this.",
+            input_schema={"type": "object", "properties": {}, "required": []},
+            defer_loading=True,
+        )
+        assert tool.defer_loading is True
+
+
+class TestAnthropicMessagesRequestReasoningFields:
+    """Tests for reasoning settings on the request."""
+    
+    def test_output_config_is_a_declared_field(self):
+        """
+        What it does: Verifies output_config is read as a field.
+        Purpose: The converter reads the effort from it.
+        """
+        request = _AnthropicMessagesRequest(
+            model="claude-sonnet-5", max_tokens=10, messages=[{"role": "user", "content": "Hi"}],
+            thinking={"type": "adaptive", "display": "summarized"}, output_config={"effort": "xhigh"},
+        )
+        assert request.output_config == {"effort": "xhigh"}
+        assert request.thinking["type"] == "adaptive"
+    
+    def test_full_pi_request_for_opus_5_validates(self):
+        """
+        What it does: Validates a complete request shaped like the pi SDK's for claude-opus-5.
+        Purpose: Every part the SDK sends - thinking with block_binding, a fixed top-level
+                 effort, betas, an effort-only system message - must pass together.
+        """
+        request = _AnthropicMessagesRequest(
+            model="claude-opus-5",
+            max_tokens=128000,
+            stream=True,
+            system=[{"type": "text", "text": "You are an agent.", "cache_control": {"type": "ephemeral"}}],
+            thinking={
+                "type": "adaptive", "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            },
+            output_config={"effort": "high"},
+            betas=["mid-conversation-output-config-2026-07-01", "thinking-binding-controls-2026-08-01"],
+            messages=[
+                {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "", "signature": "SIG=="},
+                    {"type": "text", "text": "Hi"},
+                ]},
+                {"role": "user", "content": [{"type": "text", "text": "Go on"}]},
+                {"role": "system", "content": [], "output_config": {"effort": "xhigh"}},
+            ],
+        )
+        
+        print(f"Roles: {[m.role for m in request.messages]}")
+        assert [m.role for m in request.messages] == ["user", "assistant", "user", "system"]
+        assert request.messages[-1].output_config == {"effort": "xhigh"}
+    
+    def test_request_consisting_only_of_a_system_message_validates(self):
+        """
+        What it does: Validates a request whose only message is a system message.
+        Purpose: Validation is not the place to judge conversation shape; the converter
+                 reports a request with nothing to send.
+        """
+        request = _AnthropicMessagesRequest(
+            model="claude-opus-5", max_tokens=10,
+            messages=[{"role": "system", "content": [], "output_config": {"effort": "low"}}],
+        )
+        assert len(request.messages) == 1

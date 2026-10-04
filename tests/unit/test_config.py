@@ -969,3 +969,150 @@ class TestAccountSystemConfig:
         
         print(f"Comparing STATE_SAVE_INTERVAL_SECONDS: Expected 10, Got {config_module.STATE_SAVE_INTERVAL_SECONDS}")
         assert config_module.STATE_SAVE_INTERVAL_SECONDS == 10
+
+# ==================================================================================================
+# Native reasoning settings
+# ==================================================================================================
+
+def _reload_config_without_dotenv():
+    """
+    Reloads kiro.config with .env loading switched off.
+    
+    The settings under test must come from the environment prepared by the test alone,
+    not from whatever .env the developer running the tests happens to have.
+    """
+    from importlib import reload
+    import kiro.config as config_module
+    with patch("dotenv.load_dotenv"):
+        reload(config_module)
+    return config_module
+
+
+class TestNativeReasoningConfig:
+    """Tests for NATIVE_REASONING, NATIVE_REASONING_DISPLAY and NATIVE_REASONING_MODELS."""
+    
+    @pytest.fixture(autouse=True)
+    def restore_config_module(self):
+        """Reloads kiro.config after each test, so the values set here do not outlive it."""
+        yield
+        from importlib import reload
+        import kiro.config as config_module
+        reload(config_module)
+    
+    def test_native_reasoning_enabled_by_default(self, monkeypatch):
+        """
+        What it does: Verifies NATIVE_REASONING defaults to enabled.
+        Purpose: Reasoning levels must work without any configuration.
+        """
+        monkeypatch.delenv("NATIVE_REASONING", raising=False)
+        
+        config_module = _reload_config_without_dotenv()
+        
+        print(f"NATIVE_REASONING_ENABLED = {config_module.NATIVE_REASONING_ENABLED}")
+        assert config_module.NATIVE_REASONING_ENABLED is True
+    
+    @pytest.mark.parametrize("value", ["false", "False", "FALSE", "0", "no", "off", "disabled"])
+    def test_native_reasoning_can_be_switched_off(self, monkeypatch, value):
+        """
+        What it does: Verifies every "off" spelling disables native reasoning.
+        Purpose: Users must be able to return to the previous behaviour.
+        """
+        monkeypatch.setenv("NATIVE_REASONING", value)
+        
+        config_module = _reload_config_without_dotenv()
+        
+        assert config_module.NATIVE_REASONING_ENABLED is False
+    
+    @pytest.mark.parametrize("value", ["true", "1", "yes", "on", "", "anything-else"])
+    def test_other_values_leave_it_enabled(self, monkeypatch, value):
+        """
+        What it does: Verifies any value that is not an "off" spelling leaves it enabled.
+        Purpose: Same rule as FAKE_REASONING, so the two settings behave alike.
+        """
+        monkeypatch.setenv("NATIVE_REASONING", value)
+        
+        config_module = _reload_config_without_dotenv()
+        
+        assert config_module.NATIVE_REASONING_ENABLED is True
+    
+    def test_display_defaults_to_summarized(self, monkeypatch):
+        """
+        What it does: Verifies NATIVE_REASONING_DISPLAY defaults to "summarized".
+        Purpose: Without it claude-sonnet-5 returns no readable reasoning at all.
+        """
+        monkeypatch.delenv("NATIVE_REASONING_DISPLAY", raising=False)
+        
+        config_module = _reload_config_without_dotenv()
+        
+        assert config_module.NATIVE_REASONING_DISPLAY == "summarized"
+    
+    @pytest.mark.parametrize("value, expected", [
+        ("omitted", "omitted"),
+        ("OMITTED", "omitted"),
+        ("Summarized", "summarized"),
+        ("updates", "summarized"),
+        ("", "summarized"),
+        ("nonsense", "summarized"),
+    ])
+    def test_display_accepts_only_values_kiro_knows(self, monkeypatch, value, expected):
+        """
+        What it does: Verifies only "summarized" and "omitted" are accepted, in any case.
+        Purpose: Any other value sent to Kiro fails the whole request, so a typo in .env
+                 must fall back to the default instead.
+        """
+        monkeypatch.setenv("NATIVE_REASONING_DISPLAY", value)
+        
+        config_module = _reload_config_without_dotenv()
+        
+        print(f"{value!r} -> {config_module.NATIVE_REASONING_DISPLAY!r}")
+        assert config_module.NATIVE_REASONING_DISPLAY == expected
+    
+    def test_models_default_to_the_verified_list(self, monkeypatch):
+        """
+        What it does: Verifies NATIVE_REASONING_MODELS defaults to the built-in list.
+        Purpose: claude-opus-5 must be known from the first request - fake reasoning gets
+                 its requests declined by Kiro.
+        """
+        monkeypatch.delenv("NATIVE_REASONING_MODELS", raising=False)
+        
+        config_module = _reload_config_without_dotenv()
+        
+        print(f"Models: {config_module.NATIVE_REASONING_MODELS}")
+        assert config_module.NATIVE_REASONING_MODELS == config_module.DEFAULT_NATIVE_REASONING_MODELS
+        assert "claude-opus-5" in config_module.NATIVE_REASONING_MODELS
+        assert "claude-sonnet-5" in config_module.NATIVE_REASONING_MODELS
+        assert "claude-haiku-4.5" not in config_module.NATIVE_REASONING_MODELS
+    
+    def test_default_list_is_not_shared_with_the_setting(self, monkeypatch):
+        """
+        What it does: Verifies the setting is a copy of the built-in list.
+        Purpose: Code that edits the setting must not edit the default along with it.
+        """
+        monkeypatch.delenv("NATIVE_REASONING_MODELS", raising=False)
+        
+        config_module = _reload_config_without_dotenv()
+        
+        assert config_module.NATIVE_REASONING_MODELS is not config_module.DEFAULT_NATIVE_REASONING_MODELS
+    
+    def test_models_from_environment(self, monkeypatch):
+        """
+        What it does: Verifies a comma-separated list is parsed, ignoring spaces and empty entries.
+        Purpose: Hand-written lists in .env are rarely tidy.
+        """
+        monkeypatch.setenv("NATIVE_REASONING_MODELS", " claude-opus-5 ,claude-future-9,, ,claude-sonnet-5,")
+        
+        config_module = _reload_config_without_dotenv()
+        
+        assert config_module.NATIVE_REASONING_MODELS == ["claude-opus-5", "claude-future-9", "claude-sonnet-5"]
+    
+    def test_empty_models_setting_means_no_known_models(self, monkeypatch):
+        """
+        What it does: Verifies an explicitly empty setting gives an empty list.
+        Purpose: "Set to nothing" is a deliberate choice - learn everything from Kiro -
+                 and must not silently turn back into the default list.
+        """
+        monkeypatch.setenv("NATIVE_REASONING_MODELS", "")
+        
+        config_module = _reload_config_without_dotenv()
+        
+        assert config_module.NATIVE_REASONING_MODELS == []

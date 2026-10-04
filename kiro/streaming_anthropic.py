@@ -44,6 +44,7 @@ from kiro.streaming_core import (
     collect_stream_to_result,
     FirstTokenTimeoutError,
     KiroEvent,
+    DEFAULT_REFUSAL_EXPLANATION,
     calculate_tokens_from_context_usage,
     stream_with_first_token_retry,
 )
@@ -96,6 +97,28 @@ def generate_thinking_signature() -> str:
         Placeholder signature string
     """
     return f"sig_{uuid.uuid4().hex[:32]}"
+
+
+def build_refusal_stop_details(refusal: Dict[str, str]) -> Dict[str, Any]:
+    """
+    Builds the Anthropic `stop_details` object for a request Kiro declined.
+    
+    Anthropic reports a refusal as `stop_reason: "refusal"` together with
+    `stop_details: {"type": "refusal", "category": ..., "explanation": ...}`.
+    Kiro names categories in upper case (REASONING_EXTRACTION); Anthropic's are lower case.
+    
+    Args:
+        refusal: {"category": ..., "explanation": ...} from a stop event
+    
+    Returns:
+        `stop_details` object for the response
+    """
+    category = (refusal.get("category") or "").strip().lower()
+    return {
+        "type": "refusal",
+        "category": category or None,
+        "explanation": (refusal.get("explanation") or "").strip() or DEFAULT_REFUSAL_EXPLANATION,
+    }
 
 
 def _extract_cache_usage_fields(usage: Optional[Dict[str, Any]]) -> Dict[str, int]:
@@ -191,8 +214,14 @@ async def stream_kiro_to_anthropic(
     tool_blocks: List[Dict[str, Any]] = []
     tool_input_buffers: Dict[int, str] = {}  # index -> accumulated JSON
     
-    # Generate signature for thinking block (used if thinking is present)
+    # Placeholder signature for a thinking block produced by fake reasoning.
+    # A block of the model's own reasoning gets Kiro's real signature instead.
     thinking_signature = generate_thinking_signature()
+    thinking_block_is_native = False
+    
+    # Why Kiro stopped, when it says so; `refusal` is set when it declined the request
+    upstream_stop_reason: Optional[str] = None
+    refusal: Optional[Dict[str, str]] = None
     
     # Track context usage for token calculation
     context_usage_percentage: Optional[float] = None
@@ -262,18 +291,21 @@ async def stream_kiro_to_anthropic(
                 thinking_content = event.thinking_content or ""
                 full_thinking_content += thinking_content
                 
-                # Handle thinking content based on mode
-                if FAKE_REASONING_HANDLING == "as_reasoning_content":
+                # The model's own reasoning always becomes a thinking block. Reasoning
+                # extracted from tags by fake reasoning follows FAKE_REASONING_HANDLING.
+                if event.thinking_is_native or FAKE_REASONING_HANDLING == "as_reasoning_content":
                     # Use native Anthropic thinking content blocks
                     if not thinking_block_started:
                         thinking_block_index = current_block_index
+                        thinking_block_is_native = event.thinking_is_native
                         yield format_sse_event("content_block_start", {
                             "type": "content_block_start",
                             "index": thinking_block_index,
                             "content_block": {
                                 "type": "thinking",
                                 "thinking": "",
-                                "signature": thinking_signature
+                                # Kiro's signature arrives after the text, as a signature_delta
+                                "signature": "" if thinking_block_is_native else thinking_signature
                             }
                         })
                         thinking_block_started = True
@@ -322,6 +354,23 @@ async def stream_kiro_to_anthropic(
                             }
                         })
                 # For "strip" mode, we just skip the thinking content
+            
+            elif event.type == "thinking_signature" and event.thinking_signature:
+                # Kiro's signature for the reasoning block that is open. A signature with no
+                # reasoning text before it (display "omitted") has no block to belong to.
+                if thinking_block_started and thinking_block_is_native and thinking_block_index is not None:
+                    yield format_sse_event("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": thinking_block_index,
+                        "delta": {
+                            "type": "signature_delta",
+                            "signature": event.thinking_signature
+                        }
+                    })
+            
+            elif event.type == "stop":
+                upstream_stop_reason = event.stop_reason
+                refusal = event.refusal
             
             elif event.type == "tool_use" and event.tool_use:
                 # Close thinking block if open
@@ -634,26 +683,41 @@ async def stream_kiro_to_anthropic(
             if prompt_source != "unknown":
                 input_tokens = prompt_tokens
         
-        # Determine stop reason (truncation has highest priority)
-        if content_was_truncated:
+        # Determine stop reason (a refusal first, then truncation)
+        if refusal is not None:
+            stop_reason = "refusal"
+        elif content_was_truncated:
             stop_reason = "max_tokens"
         elif tool_blocks:
             stop_reason = "tool_use"
         else:
             stop_reason = "end_turn"
         
+        if upstream_stop_reason:
+            logger.debug(f"Kiro stop reason: {upstream_stop_reason} -> stop_reason={stop_reason}")
+        
         # Send message_delta with stop_reason and usage
         usage_payload = {
             "output_tokens": output_tokens
         }
         usage_payload.update(upstream_cache_usage)
+        
+        message_delta: Dict[str, Any] = {
+            "stop_reason": stop_reason,
+            "stop_sequence": None
+        }
+        if refusal is not None:
+            # Kiro declined the request: say so explicitly. Without this the client would
+            # get an empty answer that looks like a normal completion.
+            message_delta["stop_details"] = build_refusal_stop_details(refusal)
+            logger.warning(
+                f"Kiro declined the request to '{model}': category={refusal.get('category') or 'unknown'}, "
+                f"explanation={refusal.get('explanation') or '(none)'}"
+            )
 
         yield format_sse_event("message_delta", {
             "type": "message_delta",
-            "delta": {
-                "stop_reason": stop_reason,
-                "stop_sequence": None
-            },
+            "delta": message_delta,
             "usage": usage_payload
         })
         
@@ -764,18 +828,30 @@ async def collect_anthropic_response(
     # Build content blocks
     content_blocks = []
     
-    # Add thinking block FIRST if there's thinking content and mode is as_reasoning_content
-    if result.thinking_content and FAKE_REASONING_HANDLING == "as_reasoning_content":
+    # Add thinking block FIRST. The model's own reasoning always becomes a thinking block,
+    # with Kiro's signature; reasoning extracted from tags by fake reasoning does so only
+    # in as_reasoning_content mode, with a placeholder signature.
+    if result.thinking_content and (
+        result.thinking_is_native or FAKE_REASONING_HANDLING == "as_reasoning_content"
+    ):
         content_blocks.append({
             "type": "thinking",
             "thinking": result.thinking_content,
-            "signature": generate_thinking_signature()
+            "signature": (
+                result.thinking_signature
+                if result.thinking_is_native and result.thinking_signature
+                else generate_thinking_signature()
+            )
         })
     
     # Add text block if there's content
     # For include_as_text mode, prepend thinking content to regular content
     text_content = result.content
-    if result.thinking_content and FAKE_REASONING_HANDLING == "include_as_text":
+    if (
+        result.thinking_content
+        and not result.thinking_is_native
+        and FAKE_REASONING_HANDLING == "include_as_text"
+    ):
         text_content = result.thinking_content + text_content
     
     if text_content:
@@ -831,8 +907,14 @@ async def collect_anthropic_response(
             f"{'Model will be notified automatically about truncation.' if TRUNCATION_RECOVERY else 'Set TRUNCATION_RECOVERY=true in .env to auto-notify model about truncation.'}"
         )
     
-    # Determine stop reason (truncation has highest priority)
-    if content_was_truncated:
+    # Determine stop reason (a refusal first, then truncation)
+    if result.refusal is not None:
+        stop_reason = "refusal"
+        logger.warning(
+            f"Kiro declined the request to '{model}': category={result.refusal.get('category') or 'unknown'}, "
+            f"explanation={result.refusal.get('explanation') or '(none)'}"
+        )
+    elif content_was_truncated:
         stop_reason = "max_tokens"
     elif result.tool_calls:
         stop_reason = "tool_use"
@@ -851,7 +933,7 @@ async def collect_anthropic_response(
     }
     usage_payload.update(upstream_cache_usage)
 
-    return {
+    anthropic_response: Dict[str, Any] = {
         "id": message_id,
         "type": "message",
         "role": "assistant",
@@ -861,6 +943,10 @@ async def collect_anthropic_response(
         "stop_sequence": None,
         "usage": usage_payload
     }
+    if result.refusal is not None:
+        anthropic_response["stop_details"] = build_refusal_stop_details(result.refusal)
+    
+    return anthropic_response
 
 
 async def stream_with_first_token_retry_anthropic(

@@ -17,6 +17,7 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from kiro.streaming_anthropic import (
+    build_refusal_stop_details,
     generate_message_id,
     generate_thinking_signature,
     format_sse_event,
@@ -1667,3 +1668,547 @@ class TestStreamingAnthropicTruncationDetection:
         # Should detect truncation and set max_tokens
         assert result["stop_reason"] == "max_tokens"
         print("✓ collect_anthropic_response detects truncation correctly")
+
+
+# ==================================================================================================
+# Native reasoning and refusals
+# ==================================================================================================
+
+def _parse_anthropic_events(raw_events):
+    """Parses Anthropic SSE strings into (event name, data) pairs."""
+    parsed = []
+    for raw in raw_events:
+        lines = raw.strip().split("\n")
+        parsed.append((lines[0][len("event: "):], json.loads(lines[1][len("data: "):])))
+    return parsed
+
+
+async def _run_anthropic_stream(events, mock_response, mock_model_cache, mock_auth_manager,
+                                handling="as_reasoning_content"):
+    """Runs the Anthropic streaming formatter over the given KiroEvents and returns parsed SSE events."""
+    async def mock_parse_kiro_stream(*args, **kwargs):
+        for event in events:
+            yield event
+    
+    raw = []
+    with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+        with patch('kiro.streaming_anthropic.FAKE_REASONING_HANDLING', handling):
+            async for chunk in stream_kiro_to_anthropic(
+                mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+            ):
+                raw.append(chunk)
+    return _parse_anthropic_events(raw)
+
+
+ANTHROPIC_REFUSAL = {
+    "category": "REASONING_EXTRACTION",
+    "explanation": "The selected model cannot continue this conversation.",
+}
+
+
+class TestStreamingAnthropicNativeReasoning:
+    """Tests for the model's own reasoning in Anthropic streaming."""
+    
+    @pytest.mark.asyncio
+    async def test_native_reasoning_becomes_thinking_block_with_real_signature(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies native reasoning is streamed as a thinking block that starts
+                      with an empty signature and receives Kiro's signature as a signature_delta.
+        Goal: This is the sequence the Anthropic API itself sends. Clients append signature
+              deltas to the block's signature, so the start value must be empty.
+        """
+        events = [
+            KiroEvent(type="thinking", thinking_content="Multiples of 3: 333. ", thinking_is_native=True),
+            KiroEvent(type="thinking", thinking_content="Of 7: 142.", thinking_is_native=True),
+            KiroEvent(type="thinking_signature", thinking_signature="KIRO_SIG=="),
+            KiroEvent(type="content", content="381"),
+            KiroEvent(type="stop", stop_reason="END_TURN"),
+            KiroEvent(type="context_usage", context_usage_percentage=1.0),
+        ]
+        
+        parsed = await _run_anthropic_stream(events, mock_response, mock_model_cache, mock_auth_manager)
+        
+        sequence = [(name, data.get("delta", {}).get("type") or data.get("content_block", {}).get("type"))
+                    for name, data in parsed]
+        print(f"Sequence: {sequence}")
+        assert sequence == [
+            ("message_start", None),
+            ("content_block_start", "thinking"),
+            ("content_block_delta", "thinking_delta"),
+            ("content_block_delta", "thinking_delta"),
+            ("content_block_delta", "signature_delta"),
+            ("content_block_stop", None),
+            ("content_block_start", "text"),
+            ("content_block_delta", "text_delta"),
+            ("content_block_stop", None),
+            ("message_delta", None),
+            ("message_stop", None),
+        ]
+        
+        block_start = parsed[1][1]
+        assert block_start["index"] == 0
+        assert block_start["content_block"] == {"type": "thinking", "thinking": "", "signature": ""}
+        assert parsed[4][1]["delta"] == {"type": "signature_delta", "signature": "KIRO_SIG=="}
+        assert parsed[4][1]["index"] == 0
+        assert parsed[6][1]["index"] == 1
+        assert parsed[9][1]["delta"]["stop_reason"] == "end_turn"
+    
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("handling", ["as_reasoning_content", "remove", "pass", "strip_tags", "include_as_text"])
+    async def test_native_reasoning_is_a_thinking_block_in_every_handling_mode(
+        self, handling, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies native reasoning becomes a thinking block whatever
+                      FAKE_REASONING_HANDLING says.
+        Goal: That setting governs fake reasoning only.
+        """
+        events = [
+            KiroEvent(type="thinking", thinking_content="native thought", thinking_is_native=True),
+            KiroEvent(type="content", content="answer"),
+        ]
+        
+        parsed = await _run_anthropic_stream(events, mock_response, mock_model_cache, mock_auth_manager, handling)
+        
+        block_types = [d["content_block"]["type"] for n, d in parsed if n == "content_block_start"]
+        text = "".join(d["delta"].get("text", "") for n, d in parsed if n == "content_block_delta")
+        print(f"[{handling}] blocks={block_types} text={text!r}")
+        assert block_types == ["thinking", "text"]
+        assert "native thought" not in text
+    
+    @pytest.mark.asyncio
+    async def test_fake_reasoning_keeps_placeholder_signature(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies a fake reasoning block still starts with a placeholder signature.
+        Goal: The existing behaviour of fake reasoning must not change.
+        """
+        events = [
+            KiroEvent(type="thinking", thinking_content="fake thought"),
+            KiroEvent(type="content", content="answer"),
+        ]
+        
+        parsed = await _run_anthropic_stream(events, mock_response, mock_model_cache, mock_auth_manager)
+        
+        block_start = next(d for n, d in parsed if n == "content_block_start")
+        assert block_start["content_block"]["signature"].startswith("sig_")
+        assert all(d["delta"]["type"] != "signature_delta" for n, d in parsed if n == "content_block_delta")
+    
+    @pytest.mark.asyncio
+    async def test_signature_without_reasoning_text_opens_no_block(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies a signature that arrives with no reasoning text produces nothing.
+        Goal: With display "omitted" Kiro sends only a signature. A block index must not be
+              consumed and no stray delta may be emitted for a block that was never opened.
+        """
+        events = [
+            KiroEvent(type="thinking_signature", thinking_signature="ONLY_SIG=="),
+            KiroEvent(type="content", content="answer"),
+        ]
+        
+        parsed = await _run_anthropic_stream(events, mock_response, mock_model_cache, mock_auth_manager)
+        
+        starts = [d for n, d in parsed if n == "content_block_start"]
+        assert len(starts) == 1
+        assert starts[0]["content_block"]["type"] == "text"
+        assert starts[0]["index"] == 0
+        assert all("ONLY_SIG==" not in json.dumps(d) for _, d in parsed)
+    
+    @pytest.mark.asyncio
+    async def test_signature_is_not_attached_to_a_fake_reasoning_block(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies Kiro's signature is not added to a block opened by fake reasoning.
+        Goal: That block already carries a placeholder; appending a second signature would
+              corrupt it at the client.
+        """
+        events = [
+            KiroEvent(type="thinking", thinking_content="fake thought"),
+            KiroEvent(type="thinking_signature", thinking_signature="KIRO_SIG=="),
+            KiroEvent(type="content", content="answer"),
+        ]
+        
+        parsed = await _run_anthropic_stream(events, mock_response, mock_model_cache, mock_auth_manager)
+        
+        assert all("KIRO_SIG==" not in json.dumps(d) for _, d in parsed)
+    
+    @pytest.mark.asyncio
+    async def test_reasoning_followed_by_tool_call(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Verifies reasoning followed by a tool call yields correctly indexed blocks.
+        Goal: This is the common shape of an agent turn on a thinking model.
+        """
+        events = [
+            KiroEvent(type="thinking", thinking_content="I should read it", thinking_is_native=True),
+            KiroEvent(type="thinking_signature", thinking_signature="SIG=="),
+            KiroEvent(type="stop", stop_reason="TOOL_USE"),
+            KiroEvent(type="context_usage", context_usage_percentage=1.0),
+            KiroEvent(type="tool_use", tool_use={
+                "id": "toolu_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a"}'}
+            }),
+        ]
+        
+        parsed = await _run_anthropic_stream(events, mock_response, mock_model_cache, mock_auth_manager)
+        
+        starts = [(d["index"], d["content_block"]["type"]) for n, d in parsed if n == "content_block_start"]
+        stops = [d["index"] for n, d in parsed if n == "content_block_stop"]
+        print(f"Starts: {starts}, stops: {stops}")
+        assert starts == [(0, "thinking"), (1, "tool_use")]
+        assert stops == [0, 1]
+        assert next(d for n, d in parsed if n == "message_delta")["delta"]["stop_reason"] == "tool_use"
+
+
+class TestStreamingAnthropicRefusal:
+    """Tests for a request Kiro declined, in Anthropic streaming."""
+    
+    @pytest.mark.asyncio
+    async def test_refusal_sets_stop_reason_and_stop_details(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Verifies a refusal yields stop_reason "refusal" with stop_details.
+        Goal: This used to be stop_reason "end_turn" with no content - a silent empty answer.
+              Clients read the explanation from message_delta.delta.stop_details.
+        """
+        events = [
+            KiroEvent(type="stop", stop_reason="CONTENT_FILTERED", refusal=ANTHROPIC_REFUSAL),
+            KiroEvent(type="context_usage", context_usage_percentage=0.7),
+        ]
+        
+        parsed = await _run_anthropic_stream(events, mock_response, mock_model_cache, mock_auth_manager)
+        
+        print(f"Events: {[n for n, _ in parsed]}")
+        assert [n for n, _ in parsed] == ["message_start", "message_delta", "message_stop"]
+        delta = parsed[1][1]["delta"]
+        assert delta == {
+            "stop_reason": "refusal",
+            "stop_sequence": None,
+            "stop_details": {
+                "type": "refusal",
+                "category": "reasoning_extraction",
+                "explanation": "The selected model cannot continue this conversation.",
+            },
+        }
+    
+    @pytest.mark.asyncio
+    async def test_refusal_after_partial_text_closes_the_block_first(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies a refusal that follows some text closes the text block before stopping.
+        Goal: Every opened block must be closed, or clients fail to assemble the message.
+        """
+        events = [
+            KiroEvent(type="content", content="I started to "),
+            KiroEvent(type="stop", stop_reason="CONTENT_FILTERED", refusal=ANTHROPIC_REFUSAL),
+        ]
+        
+        parsed = await _run_anthropic_stream(events, mock_response, mock_model_cache, mock_auth_manager)
+        
+        names = [n for n, _ in parsed]
+        assert names == ["message_start", "content_block_start", "content_block_delta",
+                         "content_block_stop", "message_delta", "message_stop"]
+        assert parsed[4][1]["delta"]["stop_reason"] == "refusal"
+    
+    @pytest.mark.asyncio
+    async def test_refusal_wins_over_tool_use(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Verifies a refusal decides the stop reason even when a tool call is present.
+        Goal: Of everything that can be true at once, the refusal is what the user must learn.
+        """
+        events = [
+            KiroEvent(type="stop", stop_reason="CONTENT_FILTERED", refusal=ANTHROPIC_REFUSAL),
+            KiroEvent(type="tool_use", tool_use={
+                "id": "toolu_1", "type": "function", "function": {"name": "f", "arguments": "{}"}
+            }),
+        ]
+        
+        parsed = await _run_anthropic_stream(events, mock_response, mock_model_cache, mock_auth_manager)
+        
+        assert next(d for n, d in parsed if n == "message_delta")["delta"]["stop_reason"] == "refusal"
+    
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_reason", ["END_TURN", "SOMETHING_NEW", None])
+    async def test_stop_without_refusal_has_no_stop_details(
+        self, stop_reason, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies an ordinary or unknown stop reason adds no stop_details and
+                      keeps the stop reason within the values clients know.
+        Goal: The pi SDK throws on a stop reason it does not know, so nothing new may leak out.
+        """
+        events = [
+            KiroEvent(type="content", content="hello"),
+            KiroEvent(type="stop", stop_reason=stop_reason),
+            KiroEvent(type="context_usage", context_usage_percentage=1.0),
+        ]
+        
+        parsed = await _run_anthropic_stream(events, mock_response, mock_model_cache, mock_auth_manager)
+        
+        delta = next(d for n, d in parsed if n == "message_delta")["delta"]
+        assert delta == {"stop_reason": "end_turn", "stop_sequence": None}
+    
+    @pytest.mark.asyncio
+    async def test_only_known_stop_reasons_are_ever_emitted(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Runs several stream shapes and checks every emitted stop reason.
+        Goal: Guard the set of values clients are able to handle.
+        """
+        tool = {"id": "t", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+        shapes = [
+            [KiroEvent(type="content", content="x"), KiroEvent(type="context_usage", context_usage_percentage=1.0)],
+            [KiroEvent(type="content", content="cut off")],
+            [KiroEvent(type="tool_use", tool_use=tool)],
+            [KiroEvent(type="stop", stop_reason="CONTENT_FILTERED", refusal=ANTHROPIC_REFUSAL)],
+            [KiroEvent(type="stop", stop_reason="MAX_TOKENS"), KiroEvent(type="content", content="x")],
+        ]
+        
+        for shape in shapes:
+            parsed = await _run_anthropic_stream(shape, mock_response, mock_model_cache, mock_auth_manager)
+            stop_reason = next(d for n, d in parsed if n == "message_delta")["delta"]["stop_reason"]
+            print(f"stop_reason={stop_reason}")
+            assert stop_reason in {"end_turn", "max_tokens", "tool_use", "refusal"}
+
+
+class TestBuildRefusalStopDetails:
+    """Tests for build_refusal_stop_details()."""
+    
+    def test_category_is_lowercased(self):
+        """
+        What it does: Verifies Kiro's upper-case category becomes Anthropic's lower-case one.
+        Goal: Anthropic clients compare against "cyber", "bio", "reasoning_extraction".
+        """
+        details = build_refusal_stop_details({"category": "REASONING_EXTRACTION", "explanation": "No."})
+        assert details == {"type": "refusal", "category": "reasoning_extraction", "explanation": "No."}
+    
+    @pytest.mark.parametrize("refusal", [{}, {"category": "", "explanation": ""}, {"category": None, "explanation": None}])
+    def test_missing_fields_get_safe_values(self, refusal):
+        """
+        What it does: Verifies an empty refusal yields a null category and a default explanation.
+        Goal: The explanation is what the user is shown; it must never be empty.
+        """
+        details = build_refusal_stop_details(refusal)
+        print(f"Details: {details}")
+        assert details["type"] == "refusal"
+        assert details["category"] is None
+        assert details["explanation"].strip() != ""
+
+
+class TestCollectAnthropicResponseNativeReasoningAndRefusal:
+    """Tests for non-streaming Anthropic responses with native reasoning and refusals."""
+    
+    @pytest.mark.asyncio
+    async def test_native_reasoning_block_carries_kiro_signature(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies the thinking block of a non-streaming response has Kiro's signature.
+        Goal: Streaming and non-streaming must offer the same thing.
+        """
+        mock_result = StreamResult(
+            content="381", thinking_content="Counting...", thinking_is_native=True,
+            thinking_signature="KIRO_SIG==", context_usage_percentage=1.0, stop_reason="END_TURN",
+        )
+        
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', return_value=mock_result):
+            with patch('kiro.streaming_anthropic.FAKE_REASONING_HANDLING', 'remove'):
+                result = await collect_anthropic_response(
+                    mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+                )
+        
+        print(f"Content: {result['content']}")
+        assert result["content"] == [
+            {"type": "thinking", "thinking": "Counting...", "signature": "KIRO_SIG=="},
+            {"type": "text", "text": "381"},
+        ]
+        assert result["stop_reason"] == "end_turn"
+        assert "stop_details" not in result
+    
+    @pytest.mark.asyncio
+    async def test_native_reasoning_without_signature_gets_placeholder(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies a native block without a signature still gets a non-empty one.
+        Goal: Clients turn a thinking block with an empty signature into plain text on replay.
+        """
+        mock_result = StreamResult(
+            content="x", thinking_content="thought", thinking_is_native=True, context_usage_percentage=1.0,
+        )
+        
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', return_value=mock_result):
+            result = await collect_anthropic_response(
+                mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+            )
+        
+        assert result["content"][0]["signature"].strip() != ""
+    
+    @pytest.mark.asyncio
+    async def test_kiro_signature_is_not_put_on_fake_reasoning(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies a fake reasoning block does not receive Kiro's signature.
+        Goal: The signature belongs to Kiro's own reasoning, not to text extracted from tags.
+        """
+        mock_result = StreamResult(
+            content="x", thinking_content="fake thought", thinking_is_native=False,
+            thinking_signature="KIRO_SIG==", context_usage_percentage=1.0,
+        )
+        
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', return_value=mock_result):
+            with patch('kiro.streaming_anthropic.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+                result = await collect_anthropic_response(
+                    mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+                )
+        
+        assert result["content"][0]["type"] == "thinking"
+        assert result["content"][0]["signature"] != "KIRO_SIG=="
+    
+    @pytest.mark.asyncio
+    async def test_signature_alone_adds_no_thinking_block(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Verifies no thinking block is produced when there is no reasoning text.
+        Goal: An empty thinking block gives the client nothing to show.
+        """
+        mock_result = StreamResult(content="answer", thinking_signature="SIG==", context_usage_percentage=1.0)
+        
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', return_value=mock_result):
+            result = await collect_anthropic_response(
+                mock_response, "claude-sonnet-5", mock_model_cache, mock_auth_manager
+            )
+        
+        assert [b["type"] for b in result["content"]] == ["text"]
+    
+    @pytest.mark.asyncio
+    async def test_refusal(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Verifies a refusal yields stop_reason "refusal" and top-level stop_details.
+        Goal: A non-streaming client must be told about a declined request as well.
+        """
+        mock_result = StreamResult(
+            content="", stop_reason="CONTENT_FILTERED", refusal=ANTHROPIC_REFUSAL, context_usage_percentage=0.7,
+        )
+        
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', return_value=mock_result):
+            result = await collect_anthropic_response(
+                mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+            )
+        
+        print(f"Result: {result}")
+        assert result["stop_reason"] == "refusal"
+        assert result["content"] == []
+        assert result["stop_details"] == {
+            "type": "refusal",
+            "category": "reasoning_extraction",
+            "explanation": "The selected model cannot continue this conversation.",
+        }
+    
+    @pytest.mark.asyncio
+    async def test_refusal_wins_over_tool_calls_and_truncation(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies a refusal decides the stop reason over tool calls and truncation.
+        Goal: Same priority as in streaming.
+        """
+        mock_result = StreamResult(
+            content="partial", refusal=ANTHROPIC_REFUSAL,
+            tool_calls=[{"id": "t", "type": "function", "function": {"name": "f", "arguments": "{}"}}],
+        )
+        
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', return_value=mock_result):
+            result = await collect_anthropic_response(
+                mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+            )
+        
+        assert result["stop_reason"] == "refusal"
+
+
+class TestStreamingAnthropicFromRealFrames:
+    """Tests that run real framed bytes through the whole Anthropic formatter, parser included."""
+    
+    @staticmethod
+    def _response(chunks):
+        response = AsyncMock()
+        response.status_code = 200
+        response.aclose = AsyncMock()
+        
+        async def aiter_bytes():
+            for chunk in chunks:
+                yield chunk
+        
+        response.aiter_bytes = aiter_bytes
+        return response
+    
+    @pytest.mark.asyncio
+    async def test_real_kiro_refusal_bytes_streaming(self, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Streams the refusal response recorded from the real Kiro API.
+        Goal: The exact bytes that used to produce a silent empty answer must now produce
+              an explicit refusal.
+        """
+        from test_parsers import REAL_KIRO_REFUSAL_RESPONSE
+        response = self._response([REAL_KIRO_REFUSAL_RESPONSE])
+        
+        raw = []
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            async for chunk in stream_kiro_to_anthropic(response, "claude-opus-5", mock_model_cache, mock_auth_manager):
+                raw.append(chunk)
+        
+        delta = next(d for n, d in _parse_anthropic_events(raw) if n == "message_delta")["delta"]
+        print(f"Delta: {delta}")
+        assert delta["stop_reason"] == "refusal"
+        assert delta["stop_details"]["category"] == "reasoning_extraction"
+        assert delta["stop_details"]["explanation"].startswith("The selected model cannot continue")
+    
+    @pytest.mark.asyncio
+    async def test_real_kiro_refusal_bytes_non_streaming(self, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Collects the real refusal response into a non-streaming message.
+        Goal: Same outcome without streaming.
+        """
+        from test_parsers import REAL_KIRO_REFUSAL_RESPONSE
+        response = self._response([REAL_KIRO_REFUSAL_RESPONSE])
+        
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            result = await collect_anthropic_response(response, "claude-opus-5", mock_model_cache, mock_auth_manager)
+        
+        assert result["stop_reason"] == "refusal"
+        assert result["stop_details"]["category"] == "reasoning_extraction"
+        assert result["content"] == []
+    
+    @pytest.mark.asyncio
+    async def test_reasoning_and_answer_from_frames(self, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Streams a framed response with reasoning, signature and text.
+        Goal: Verify nothing is lost between Kiro's bytes and the client's events.
+        """
+        from conftest import (
+            create_kiro_content_frame, create_kiro_context_usage_frame, create_kiro_metadata_frame,
+            create_kiro_reasoning_frame, create_kiro_reasoning_signature_frame,
+        )
+        response = self._response([
+            create_kiro_reasoning_frame("thought one. "),
+            create_kiro_reasoning_frame("thought two.") + create_kiro_reasoning_signature_frame("REAL_SIG=="),
+            create_kiro_content_frame("The answer."),
+            create_kiro_metadata_frame("END_TURN") + create_kiro_context_usage_frame(0.8),
+        ])
+        
+        raw = []
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            async for chunk in stream_kiro_to_anthropic(response, "claude-opus-5", mock_model_cache, mock_auth_manager):
+                raw.append(chunk)
+        
+        parsed = _parse_anthropic_events(raw)
+        thinking = "".join(d["delta"].get("thinking", "") for n, d in parsed if n == "content_block_delta")
+        signature = "".join(d["delta"].get("signature", "") for n, d in parsed if n == "content_block_delta")
+        text = "".join(d["delta"].get("text", "") for n, d in parsed if n == "content_block_delta")
+        print(f"thinking={thinking!r} signature={signature!r} text={text!r}")
+        assert thinking == "thought one. thought two."
+        assert signature == "REAL_SIG=="
+        assert text == "The answer."

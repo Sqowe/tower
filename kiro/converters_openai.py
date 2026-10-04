@@ -46,6 +46,7 @@ from kiro.converters_core import (
     ThinkingConfig,
     build_kiro_payload as core_build_kiro_payload,
 )
+from kiro.reasoning import reasoning_from_openai
 
 
 # ==================================================================================================
@@ -306,7 +307,7 @@ def reasoning_effort_to_budget(max_tokens: int, effort: str) -> int:
     
     Args:
         max_tokens: Maximum output tokens for the request
-        effort: Reasoning effort level ("none", "minimal", "low", "medium", "high", "xhigh")
+        effort: Reasoning effort level ("none", "minimal", "low", "medium", "high", "xhigh", "max")
     
     Returns:
         Thinking budget in tokens
@@ -324,6 +325,7 @@ def reasoning_effort_to_budget(max_tokens: int, effort: str) -> int:
         "medium": 0.50,   # 50% - balanced reasoning
         "high": 0.80,     # 80% - deep reasoning
         "xhigh": 0.95,    # 95% - maximum reasoning depth
+        "max": 0.95,      # 95% - a fake budget has nothing above "xhigh"
     }
     return int(max_tokens * percent[effort])
 
@@ -334,7 +336,7 @@ def extract_thinking_config_from_openai(request: ChatCompletionRequest) -> Think
     
     Handles reasoning_effort parameter:
     - "none" → disabled (no thinking tags injected)
-    - "minimal", "low", "medium", "high", "xhigh" → enabled with percentage-based budget
+    - "minimal", "low", "medium", "high", "xhigh", "max" → enabled with percentage-based budget
     - None (not specified) → enabled with default budget
     
     Args:
@@ -422,8 +424,11 @@ def build_kiro_payload(
     # Pass-through principle: we normalize and send to Kiro, Kiro decides if valid
     model_id = get_model_id_for_kiro(request_data.model, HIDDEN_MODELS)
     
-    # Extract thinking configuration from reasoning_effort
+    # Extract fake reasoning configuration from reasoning_effort
     thinking_config = extract_thinking_config_from_openai(request_data)
+    
+    # The same setting in Kiro's own vocabulary, for native reasoning
+    reasoning = reasoning_from_openai(request_data.reasoning_effort)
     
     logger.debug(
         f"Converting OpenAI request: model={request_data.model} -> {model_id}, "
@@ -440,7 +445,8 @@ def build_kiro_payload(
         tools=unified_tools,
         conversation_id=conversation_id,
         profile_arn=profile_arn,
-        thinking_config=thinking_config
+        thinking_config=thinking_config,
+        reasoning=reasoning
     )
     
     return result.payload

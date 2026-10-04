@@ -18,10 +18,22 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 from dataclasses import asdict
 
+from conftest import (
+    create_kiro_content_frame,
+    create_kiro_context_usage_frame,
+    create_kiro_event_frame,
+    create_kiro_metadata_frame,
+    create_kiro_metering_frame,
+    create_kiro_reasoning_frame,
+    create_kiro_reasoning_signature_frame,
+    create_kiro_tool_frames,
+)
 from kiro.streaming_core import (
     KiroEvent,
+    KiroStreamError,
     StreamResult,
     FirstTokenTimeoutError,
+    format_refusal_message,
     parse_kiro_stream,
     collect_stream_to_result,
     calculate_tokens_from_context_usage,
@@ -1933,3 +1945,407 @@ class TestStreamWithFirstTokenRetryCore:
         assert make_request_call_count == 1
         assert len(chunks) == 1
         print("✓ make_request called immediately when initial_response is None")
+
+# ==================================================================================================
+# Native reasoning, stop reasons and in-stream failures
+# ==================================================================================================
+
+def _response_with_chunks(chunks):
+    """Creates a mock Kiro response that streams the given byte chunks."""
+    response = AsyncMock()
+    response.status_code = 200
+    response.aclose = AsyncMock()
+    
+    async def aiter_bytes():
+        for chunk in chunks:
+            yield chunk
+    
+    response.aiter_bytes = aiter_bytes
+    return response
+
+
+class TestProcessChunkNativeEvents:
+    """Tests for the events _process_chunk() produces from native reasoning and stop frames."""
+    
+    @pytest.mark.asyncio
+    async def test_reasoning_becomes_native_thinking_event(self, mock_parser):
+        """
+        What it does: Verifies a reasoning event becomes a thinking event marked native.
+        Goal: Formatters must be able to tell the model's own reasoning from fake reasoning.
+        """
+        mock_parser.feed.return_value = [{"type": "reasoning", "data": "Counting..."}]
+        
+        events = [event async for event in _process_chunk(mock_parser, b'chunk', None)]
+        
+        print(f"Events: {events}")
+        assert len(events) == 1
+        assert events[0].type == "thinking"
+        assert events[0].thinking_content == "Counting..."
+        assert events[0].thinking_is_native is True
+    
+    @pytest.mark.asyncio
+    async def test_reasoning_does_not_pass_through_the_tag_parser(self, mock_parser):
+        """
+        What it does: Verifies native reasoning bypasses the fake reasoning tag parser.
+        Goal: Native reasoning is already separated from the answer; feeding it to the tag
+              parser would buffer or mangle it.
+        """
+        mock_parser.feed.return_value = [{"type": "reasoning", "data": "<thinking>literal tags</thinking>"}]
+        thinking_parser = MagicMock()
+        
+        events = [event async for event in _process_chunk(mock_parser, b'chunk', thinking_parser)]
+        
+        assert events[0].thinking_content == "<thinking>literal tags</thinking>"
+        thinking_parser.feed.assert_not_called()
+    
+    @pytest.mark.asyncio
+    async def test_signature_becomes_thinking_signature_event(self, mock_parser):
+        """
+        What it does: Verifies a reasoning signature becomes its own event.
+        Goal: The signature must travel to the Anthropic formatter.
+        """
+        mock_parser.feed.return_value = [{"type": "reasoning_signature", "data": "SIG=="}]
+        
+        events = [event async for event in _process_chunk(mock_parser, b'chunk', None)]
+        
+        assert len(events) == 1
+        assert events[0].type == "thinking_signature"
+        assert events[0].thinking_signature == "SIG=="
+    
+    @pytest.mark.asyncio
+    async def test_stop_event_carries_reason_and_refusal(self, mock_parser):
+        """
+        What it does: Verifies a stop event carries Kiro's reason and refusal.
+        Goal: A declined request must be recognisable downstream.
+        """
+        refusal = {"category": "REASONING_EXTRACTION", "explanation": "Pick another model."}
+        mock_parser.feed.return_value = [
+            {"type": "stop", "data": {"stop_reason": "CONTENT_FILTERED", "refusal": refusal}}
+        ]
+        
+        events = [event async for event in _process_chunk(mock_parser, b'chunk', None)]
+        
+        assert events[0].type == "stop"
+        assert events[0].stop_reason == "CONTENT_FILTERED"
+        assert events[0].refusal == refusal
+    
+    @pytest.mark.asyncio
+    async def test_stop_event_without_refusal(self, mock_parser):
+        """
+        What it does: Verifies a normal stop has no refusal.
+        Goal: Ordinary answers must not be mistaken for refusals.
+        """
+        mock_parser.feed.return_value = [{"type": "stop", "data": {"stop_reason": "END_TURN", "refusal": None}}]
+        
+        events = [event async for event in _process_chunk(mock_parser, b'chunk', None)]
+        
+        assert events[0].stop_reason == "END_TURN"
+        assert events[0].refusal is None
+    
+    @pytest.mark.asyncio
+    async def test_exception_event_raises_kiro_stream_error(self, mock_parser):
+        """
+        What it does: Verifies a failure reported inside the stream raises KiroStreamError.
+        Goal: The client must get an error, not an answer that silently ends.
+        """
+        mock_parser.feed.return_value = [
+            {"type": "exception", "data": {"exception_type": "throttlingException", "message": "Too many requests"}}
+        ]
+        
+        with pytest.raises(KiroStreamError) as error:
+            _ = [event async for event in _process_chunk(mock_parser, b'chunk', None)]
+        
+        print(f"Raised: {error.value}")
+        assert error.value.exception_type == "throttlingException"
+        assert error.value.upstream_message == "Too many requests"
+        assert "throttlingException" in str(error.value)
+        assert "Too many requests" in str(error.value)
+    
+    @pytest.mark.asyncio
+    async def test_events_before_exception_are_delivered_first(self, mock_parser):
+        """
+        What it does: Verifies content that arrived before the failure is yielded before the raise.
+        Goal: The client keeps what was already produced.
+        """
+        mock_parser.feed.return_value = [
+            {"type": "content", "data": "partial"},
+            {"type": "exception", "data": {"exception_type": "internalServerException", "message": ""}},
+        ]
+        
+        seen = []
+        with pytest.raises(KiroStreamError):
+            async for event in _process_chunk(mock_parser, b'chunk', None):
+                seen.append(event)
+        
+        assert [e.type for e in seen] == ["content"]
+    
+    @pytest.mark.asyncio
+    async def test_exception_with_missing_fields_still_raises(self, mock_parser):
+        """
+        What it does: Verifies an exception event without type or message still raises.
+        Goal: A failure must never be swallowed because its description is incomplete.
+        """
+        mock_parser.feed.return_value = [{"type": "exception", "data": {}}]
+        
+        with pytest.raises(KiroStreamError) as error:
+            _ = [event async for event in _process_chunk(mock_parser, b'chunk', None)]
+        
+        assert error.value.exception_type == "unknown"
+
+
+class TestParseKiroStreamWithRealFrames:
+    """Tests for parse_kiro_stream() fed with framed bytes, as Kiro sends them."""
+    
+    @pytest.mark.asyncio
+    async def test_reasoning_then_answer(self):
+        """
+        What it does: Parses a framed response with reasoning, signature, text and stop.
+        Goal: Verify the whole path from bytes to unified events for a thinking model.
+        """
+        response = _response_with_chunks([
+            create_kiro_reasoning_frame("Let me ") + create_kiro_reasoning_frame("count."),
+            create_kiro_reasoning_signature_frame("SIG=="),
+            create_kiro_content_frame("381"),
+            create_kiro_metadata_frame("END_TURN") + create_kiro_context_usage_frame(1.0)
+            + create_kiro_metering_frame(0.09),
+        ])
+        
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            events = [event async for event in parse_kiro_stream(response, first_token_timeout=5)]
+        
+        print(f"Event types: {[e.type for e in events]}")
+        assert [e.type for e in events] == [
+            "thinking", "thinking", "thinking_signature", "content", "stop", "context_usage", "usage",
+        ]
+        assert "".join(e.thinking_content for e in events if e.type == "thinking") == "Let me count."
+        assert all(e.thinking_is_native for e in events if e.type == "thinking")
+        assert events[4].stop_reason == "END_TURN"
+        assert events[6].usage == 0.09
+    
+    @pytest.mark.asyncio
+    async def test_reasoning_survives_fake_reasoning_being_enabled(self):
+        """
+        What it does: Parses native reasoning with the fake reasoning tag parser switched on.
+        Goal: Both mechanisms can be enabled at once; native reasoning must come through intact
+              and the answer text must not be lost in the tag parser's buffer.
+        """
+        response = _response_with_chunks([
+            create_kiro_reasoning_frame("native thought"),
+            create_kiro_content_frame("The answer is 381, counted by inclusion and exclusion."),
+            create_kiro_metadata_frame("END_TURN"),
+        ])
+        
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', True):
+            events = [event async for event in parse_kiro_stream(response, first_token_timeout=5)]
+        
+        thinking = "".join(e.thinking_content or "" for e in events if e.type == "thinking")
+        content = "".join(e.content or "" for e in events if e.type == "content")
+        print(f"thinking={thinking!r} content={content!r}")
+        assert thinking == "native thought"
+        assert content == "The answer is 381, counted by inclusion and exclusion."
+    
+    @pytest.mark.asyncio
+    async def test_tool_call_comes_after_stop_event(self):
+        """
+        What it does: Verifies tool calls are yielded at the end, after the stop event.
+        Goal: Formatters must record the stop reason and finish only when the stream ends -
+              this test pins the order they have to cope with.
+        """
+        response = _response_with_chunks([
+            create_kiro_tool_frames("read_file", "tooluse_1", '{"path": "a.txt"}'),
+            create_kiro_metadata_frame("TOOL_USE"),
+        ])
+        
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            events = [event async for event in parse_kiro_stream(response, first_token_timeout=5)]
+        
+        assert [e.type for e in events] == ["stop", "tool_use"]
+        assert events[1].tool_use["function"]["name"] == "read_file"
+    
+    @pytest.mark.asyncio
+    async def test_refusal_only_response(self):
+        """
+        What it does: Parses a response that consists of a refusal and nothing else.
+        Goal: This is what claude-opus-5 sends when it declines; it must yield a stop event
+              with the refusal rather than an empty stream.
+        """
+        response = _response_with_chunks([
+            create_kiro_metadata_frame("CONTENT_FILTERED", "REASONING_EXTRACTION", "Pick another model.")
+            + create_kiro_context_usage_frame(0.7),
+        ])
+        
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            events = [event async for event in parse_kiro_stream(response, first_token_timeout=5)]
+        
+        assert [e.type for e in events] == ["stop", "context_usage"]
+        assert events[0].refusal == {"category": "REASONING_EXTRACTION", "explanation": "Pick another model."}
+    
+    @pytest.mark.asyncio
+    async def test_exception_frame_raises(self):
+        """
+        What it does: Verifies an exception frame in the stream raises KiroStreamError.
+        Goal: End-to-end proof that an in-stream failure is not swallowed.
+        """
+        response = _response_with_chunks([
+            create_kiro_content_frame("partial"),
+            create_kiro_event_frame("throttlingException", {"message": "slow down"}, message_type="exception"),
+        ])
+        
+        seen = []
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            with pytest.raises(KiroStreamError) as error:
+                async for event in parse_kiro_stream(response, first_token_timeout=5):
+                    seen.append(event)
+        
+        assert [e.type for e in seen] == ["content"]
+        assert error.value.upstream_message == "slow down"
+
+
+class TestCollectStreamToResultNativeEvents:
+    """Tests for collect_stream_to_result() with native reasoning and stop events."""
+    
+    @pytest.mark.asyncio
+    async def test_collects_native_reasoning_and_signature(self):
+        """
+        What it does: Collects reasoning text, its signature and the answer.
+        Goal: Non-streaming responses need all three.
+        """
+        response = _response_with_chunks([
+            create_kiro_reasoning_frame("step one, ") + create_kiro_reasoning_frame("step two"),
+            create_kiro_reasoning_signature_frame("SIG=="),
+            create_kiro_content_frame("done"),
+            create_kiro_metadata_frame("END_TURN"),
+        ])
+        
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            result = await collect_stream_to_result(response)
+        
+        print(f"Result: {result}")
+        assert result.thinking_content == "step one, step two"
+        assert result.thinking_is_native is True
+        assert result.thinking_signature == "SIG=="
+        assert result.content == "done"
+        assert result.stop_reason == "END_TURN"
+        assert result.refusal is None
+    
+    @pytest.mark.asyncio
+    async def test_collects_refusal(self):
+        """
+        What it does: Collects a refusal.
+        Goal: Non-streaming responses must report a declined request too.
+        """
+        response = _response_with_chunks([
+            create_kiro_metadata_frame("CONTENT_FILTERED", "CYBER", "Not allowed."),
+        ])
+        
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            result = await collect_stream_to_result(response)
+        
+        assert result.content == ""
+        assert result.stop_reason == "CONTENT_FILTERED"
+        assert result.refusal == {"category": "CYBER", "explanation": "Not allowed."}
+    
+    @pytest.mark.asyncio
+    async def test_signature_without_text_is_not_native_thinking(self):
+        """
+        What it does: Verifies a signature alone does not mark the result as having reasoning.
+        Goal: With display "omitted" Kiro sends only a signature; there is no text to show.
+        """
+        response = _response_with_chunks([
+            create_kiro_reasoning_signature_frame("SIG=="),
+            create_kiro_content_frame("answer"),
+        ])
+        
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            result = await collect_stream_to_result(response)
+        
+        assert result.thinking_content == ""
+        assert result.thinking_is_native is False
+        assert result.thinking_signature == "SIG=="
+    
+    def test_stream_result_defaults(self):
+        """
+        What it does: Verifies the new StreamResult fields default to "nothing happened".
+        Goal: Code that builds a StreamResult without them must keep working.
+        """
+        result = StreamResult()
+        assert result.thinking_is_native is False
+        assert result.thinking_signature is None
+        assert result.stop_reason is None
+        assert result.refusal is None
+    
+    def test_kiro_event_defaults(self):
+        """
+        What it does: Verifies the new KiroEvent fields default to "nothing happened".
+        Goal: Existing code creates thinking events without the native flag - those are
+              fake reasoning and must stay so.
+        """
+        event = KiroEvent(type="thinking", thinking_content="x")
+        assert event.thinking_is_native is False
+        assert event.thinking_signature is None
+        assert event.stop_reason is None
+        assert event.refusal is None
+
+
+class TestFormatRefusalMessage:
+    """Tests for format_refusal_message()."""
+    
+    def test_explanation_and_category(self):
+        """
+        What it does: Verifies the message contains Kiro's explanation and the category.
+        Goal: The user needs both: what to do, and what triggered the refusal.
+        """
+        message = format_refusal_message({"category": "REASONING_EXTRACTION", "explanation": "Pick another model."})
+        print(f"Message: {message}")
+        assert message == "Pick another model. (Kiro refusal category: REASONING_EXTRACTION)"
+    
+    def test_missing_explanation_uses_default_text(self):
+        """
+        What it does: Verifies a refusal without explanation still produces readable text.
+        Goal: The user must never be shown an empty message.
+        """
+        message = format_refusal_message({"category": "CYBER", "explanation": ""})
+        assert message.startswith("The model declined")
+        assert "CYBER" in message
+    
+    def test_missing_category_is_left_out(self):
+        """
+        What it does: Verifies no empty category suffix is added.
+        Goal: Avoid "(Kiro refusal category: )".
+        """
+        assert format_refusal_message({"category": "", "explanation": "No."}) == "No."
+    
+    @pytest.mark.parametrize("refusal", [{}, {"category": None, "explanation": None}, {"explanation": "   "}])
+    def test_empty_refusal_never_yields_empty_text(self, refusal):
+        """
+        What it does: Verifies any shape of refusal produces non-empty text.
+        Goal: Guard against missing or None fields.
+        """
+        assert format_refusal_message(refusal).strip() != ""
+
+
+class TestKiroStreamError:
+    """Tests for the KiroStreamError exception."""
+    
+    def test_message_includes_type_and_text(self):
+        """
+        What it does: Verifies the error text names the failure and Kiro's message.
+        Goal: This text is what the client and the log show.
+        """
+        error = KiroStreamError("throttlingException", "Too many requests")
+        assert str(error) == "Kiro reported an error while responding (throttlingException): Too many requests"
+    
+    def test_message_without_upstream_text(self):
+        """
+        What it does: Verifies an error without a message has no dangling colon.
+        Goal: Keep the text readable when Kiro says nothing more.
+        """
+        error = KiroStreamError("internalServerException", "")
+        assert str(error) == "Kiro reported an error while responding (internalServerException)"
+    
+    def test_is_not_a_first_token_timeout(self):
+        """
+        What it does: Verifies the error is not treated as a first-token timeout.
+        Goal: A reported failure must not trigger the first-token retry loop.
+        """
+        assert not isinstance(KiroStreamError("x", "y"), FirstTokenTimeoutError)

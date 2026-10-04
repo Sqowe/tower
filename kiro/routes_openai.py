@@ -48,8 +48,14 @@ from kiro.auth import KiroAuthManager, AuthType
 from kiro.cache import ModelInfoCache
 from kiro.model_resolver import ModelResolver
 from kiro.converters_openai import build_kiro_payload
-from kiro.streaming_openai import stream_kiro_to_openai, collect_stream_response, stream_with_first_token_retry
+from kiro.streaming_openai import (
+    stream_kiro_to_openai,
+    collect_stream_response,
+    stream_with_first_token_retry,
+    format_stream_error_chunk,
+)
 from kiro.http_client import KiroHttpClient
+from kiro.reasoning import send_with_reasoning_negotiation
 from kiro.utils import generate_conversation_id
 from kiro.config import WEB_SEARCH_ENABLED
 from kiro.mcp_tools import handle_native_web_search, client_opted_out_of_tools
@@ -360,12 +366,11 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                 http_client = KiroHttpClient(auth_manager, shared_client=shared_client)
             
             try:
-                # Make request to Kiro API
-                response = await http_client.request_with_retry(
-                    "POST",
-                    url,
+                # Make request to Kiro API. If Kiro rejects the native reasoning settings,
+                # they are corrected or dropped and the request is sent again.
+                response = await send_with_reasoning_negotiation(
+                    lambda: http_client.request_with_retry("POST", url, kiro_payload, stream=True),
                     kiro_payload,
-                    stream=True
                 )
                 
                 if response.status_code == 200:
@@ -403,7 +408,10 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                                 logger.debug("Client disconnected during streaming (GeneratorExit in routes)")
                             except Exception as e:
                                 streaming_error = e
+                                # Tell the client what went wrong, then end the stream, so it
+                                # does not mistake a failure for an answer that simply stopped.
                                 try:
+                                    yield format_stream_error_chunk(e)
                                     yield "data: [DONE]\n\n"
                                 except Exception:
                                     pass
@@ -615,11 +623,11 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
         # Make request to Kiro API (for both streaming and non-streaming modes)
         # Important: we wait for Kiro response BEFORE returning StreamingResponse,
         # so that 200 OK means Kiro accepted the request and started responding
-        response = await http_client.request_with_retry(
-            "POST",
-            url,
+        # If Kiro rejects the native reasoning settings, they are corrected or dropped
+        # and the request is sent again.
+        response = await send_with_reasoning_negotiation(
+            lambda: http_client.request_with_retry("POST", url, kiro_payload, stream=True),
             kiro_payload,
-            stream=True
         )
         
         if response.status_code != 200:
@@ -700,9 +708,10 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     logger.debug("Client disconnected during streaming (GeneratorExit in routes)")
                 except Exception as e:
                     streaming_error = e
-                    # Try to send [DONE] to client before finishing
-                    # so client doesn't "hang" waiting for data
+                    # Tell the client what went wrong, then send [DONE] so it does not
+                    # "hang" waiting for data or mistake a failure for a short answer.
                     try:
+                        yield format_stream_error_chunk(e)
                         yield "data: [DONE]\n\n"
                     except Exception:
                         pass  # Client already disconnected

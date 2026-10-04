@@ -278,6 +278,7 @@ kiro-gateway/
 │   ├── streaming_anthropic.py       # Anthropic streaming
 │   ├── parsers.py                   # AWS SSE stream parsers
 │   ├── thinking_parser.py           # Thinking block parser (FSM)
+│   ├── reasoning.py                 # Native reasoning: client settings → Kiro, per-model learning
 │   ├── models_openai.py             # OpenAI Pydantic models
 │   ├── models_anthropic.py          # Anthropic Pydantic models
 │   ├── network_errors.py            # Network error classification
@@ -588,15 +589,38 @@ Kiro API may return tool calls in bracket format `[{...}]` instead of proper JSO
 # Parser extracts: [{"name": "get_weather", "arguments": {...}}]
 ```
 
-### 4. Thinking Block Extraction
+### 4. Reasoning: Native First, Fake as Fallback
 
-Extended thinking mode uses a finite state machine (FSM) to extract thinking blocks:
+Kiro controls a model's own thinking through `additionalModelRequestFields` at the top level
+of the request. `kiro/reasoning.py` maps the client's setting onto it and learns each model's
+limits from Kiro's own 400 answers (no hardcoded per-model table):
 
 ```python
-# Input: "Let me think...<thinking>reasoning here</thinking>The answer is..."
-# Extracted thinking: "reasoning here"
-# Extracted content: "Let me think...The answer is..."
+# Client: reasoning_effort="high"  or  thinking={"type": "adaptive"} + output_config.effort
+# Kiro:   "additionalModelRequestFields": {"thinking": {"type": "adaptive", "display": "summarized"},
+#                                          "output_config": {"effort": "high"}}
 ```
+
+Fake reasoning (prompt tags + an FSM that cuts `<thinking>` out of the answer) remains for models
+without native reasoning. The two are never combined in one request, and fake reasoning must not
+be applied to models that reason natively - on `claude-opus-5` its system prompt paragraph gets
+the request declined by Kiro.
+
+```python
+# Fake reasoning input: "<thinking>reasoning here</thinking>The answer is..."
+# Extracted thinking: "reasoning here"
+# Extracted content: "The answer is..."
+```
+
+Full description: `docs/en/REASONING.md`.
+
+### 4a. Kiro Reports Things Inside the Stream
+
+A response is a stream of typed frames. Besides text and tool calls it carries the model's
+reasoning (`reasoningContentEvent`), the stop reason and refusals (`metadataEvent`), and failures
+that happen after HTTP 200 (`:message-type: exception`). `AwsEventStreamParser` dispatches on the
+frame's event type; an unknown type is logged once, never dropped silently. When adding support
+for something Kiro sends, look at the raw frames first.
 
 ### 5. Network Error Classification
 
@@ -853,6 +877,7 @@ DEBUG_MODE="errors" python main.py
 - **README.md**: User-facing documentation
 - **tests/README.md**: Testing documentation
 - **.env.example**: Configuration template
+- **docs/en/REASONING.md**: How reasoning settings, reasoning output, refusals and system-role messages are handled
 - **GitHub Issues**: https://github.com/jwadow/kiro-gateway/issues
 
 ## Summary

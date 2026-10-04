@@ -5,8 +5,23 @@ Unit tests for AwsEventStreamParser and auxiliary parsing functions.
 Tests the parsing logic for AWS SSE stream from Kiro API.
 """
 
+import base64
+import json
+import struct
+import zlib
+
 import pytest
 
+from conftest import (
+    create_kiro_content_frame,
+    create_kiro_context_usage_frame,
+    create_kiro_event_frame,
+    create_kiro_metadata_frame,
+    create_kiro_metering_frame,
+    create_kiro_reasoning_frame,
+    create_kiro_reasoning_signature_frame,
+    create_kiro_tool_frames,
+)
 from kiro.parsers import (
     AwsEventStreamParser,
     find_matching_brace,
@@ -1357,3 +1372,502 @@ class TestTruncationRecoveryIntegration:
         
         print("Checking: Third tool call NOT marked as truncated...")
         assert aws_event_parser.tool_calls[2].get("_truncation_detected") is not True
+
+# ==================================================================================================
+# Framed input (real Kiro responses)
+# ==================================================================================================
+
+# A complete response recorded from Kiro on 2026-10-04: claude-opus-5 declining a request.
+# Two frames - metadataEvent (stop reason + refusal) and contextUsageEvent.
+REAL_KIRO_REFUSAL_RESPONSE = base64.b64decode(
+    "AAABmwAAAFP6yhqDCzpldmVudC10eXBlBwANbWV0YWRhdGFFdmVudA06Y29udGVudC10eXBlBwAQYXBwbGljYXRpb24vanNvbg06"
+    "bWVzc2FnZS10eXBlBwAFZXZlbnR7InN0b3BEZXRhaWxzIjp7InJlZnVzYWwiOnsiY2F0ZWdvcnkiOiJSRUFTT05JTkdfRVhUUkFD"
+    "VElPTiIsImV4cGxhbmF0aW9uIjoiVGhlIHNlbGVjdGVkIG1vZGVsIGNhbm5vdCBjb250aW51ZSB0aGlzIGNvbnZlcnNhdGlvbi4g"
+    "UGxlYXNlIHNlbGVjdCBhIGRpZmZlcmVudCBtb2RlbCwgb3Igc3RhcnQgYSBuZXcgY29udmVyc2F0aW9uLCBvciByZXdpbmQgdGhl"
+    "IGN1cnJlbnQgY29udmVyc2F0aW9uIHRvIGFuIGVhcmxpZXIgcG9pbnQgYW5kIHRyeSBhIGRpZmZlcmVudCBhcHByb2FjaC4ifX0s"
+    "InN0b3BSZWFzb24iOiJDT05URU5UX0ZJTFRFUkVEIn0J5vapAAAAlAAAAFe0q5ruCzpldmVudC10eXBlBwARY29udGV4dFVzYWdl"
+    "RXZlbnQNOmNvbnRlbnQtdHlwZQcAEGFwcGxpY2F0aW9uL2pzb24NOm1lc3NhZ2UtdHlwZQcABWV2ZW50eyJjb250ZXh0VXNhZ2VQ"
+    "ZXJjZW50YWdlIjowLjc3Njc5OTk3NjgyNTcxNDF91Jur2Q=="
+)
+
+
+def feed_all(parser: AwsEventStreamParser, chunks) -> list:
+    """Feeds chunks one by one and returns every event produced."""
+    events = []
+    for chunk in chunks:
+        events.extend(parser.feed(chunk))
+    return events
+
+
+class TestAwsEventStreamParserFramedEvents:
+    """Tests for the event kinds read from real, framed Kiro responses."""
+    
+    def test_content_frame(self, aws_event_parser):
+        """
+        What it does: Verifies an assistantResponseEvent frame yields a content event.
+        Goal: Ensure framed text is read exactly like unframed text.
+        """
+        print("Action: Feeding a framed content event...")
+        events = aws_event_parser.feed(create_kiro_content_frame("Hello"))
+        
+        print(f"Events: {events}")
+        assert events == [{"type": "content", "data": "Hello"}]
+    
+    def test_reasoning_text_frame(self, aws_event_parser):
+        """
+        What it does: Verifies a reasoningContentEvent text frame yields a reasoning event.
+        Goal: The model's own reasoning must reach the client instead of being dropped.
+        """
+        events = aws_event_parser.feed(create_kiro_reasoning_frame("Counting multiples"))
+        
+        print(f"Events: {events}")
+        assert events == [{"type": "reasoning", "data": "Counting multiples"}]
+    
+    def test_reasoning_signature_frame(self, aws_event_parser):
+        """
+        What it does: Verifies a reasoningContentEvent signature frame yields its own event.
+        Goal: The signature closes the reasoning block and is passed on to Anthropic clients.
+        """
+        events = aws_event_parser.feed(create_kiro_reasoning_signature_frame("EscCCpEB=="))
+        
+        print(f"Events: {events}")
+        assert events == [{"type": "reasoning_signature", "data": "EscCCpEB=="}]
+    
+    def test_reasoning_frame_with_text_and_signature_yields_both(self, aws_event_parser):
+        """
+        What it does: Verifies a frame carrying both text and signature yields two events.
+        Goal: Nothing in a reasoning frame may be lost, whatever Kiro puts together.
+        """
+        frame = create_kiro_event_frame("reasoningContentEvent", {"signature": "sig", "text": "thought"})
+        events = aws_event_parser.feed(frame)
+        
+        print(f"Events: {events}")
+        assert events == [
+            {"type": "reasoning", "data": "thought"},
+            {"type": "reasoning_signature", "data": "sig"},
+        ]
+    
+    @pytest.mark.parametrize("payload", [{"text": ""}, {"signature": ""}, {}, {"text": None}, {"text": 5}])
+    def test_empty_reasoning_frame_yields_nothing(self, aws_event_parser, payload):
+        """
+        What it does: Verifies an empty or malformed reasoning frame yields no event.
+        Goal: Empty pieces must not open an empty reasoning block at the client.
+        """
+        events = aws_event_parser.feed(create_kiro_event_frame("reasoningContentEvent", payload))
+        assert events == []
+    
+    def test_metadata_frame_end_turn(self, aws_event_parser):
+        """
+        What it does: Verifies a metadataEvent frame yields a stop event without refusal.
+        Goal: The stop reason Kiro reports must be available to the formatters.
+        """
+        events = aws_event_parser.feed(create_kiro_metadata_frame("END_TURN"))
+        
+        print(f"Events: {events}")
+        assert events == [{"type": "stop", "data": {"stop_reason": "END_TURN", "refusal": None}}]
+    
+    def test_metadata_frame_with_refusal(self, aws_event_parser):
+        """
+        What it does: Verifies a declined request yields a stop event with the refusal.
+        Goal: This frame used to be skipped, which turned a refusal into an empty answer.
+        """
+        frame = create_kiro_metadata_frame("CONTENT_FILTERED", "REASONING_EXTRACTION", "Pick another model.")
+        events = aws_event_parser.feed(frame)
+        
+        print(f"Events: {events}")
+        assert events == [{
+            "type": "stop",
+            "data": {
+                "stop_reason": "CONTENT_FILTERED",
+                "refusal": {"category": "REASONING_EXTRACTION", "explanation": "Pick another model."},
+            },
+        }]
+    
+    @pytest.mark.parametrize("payload, expected_reason, expected_refusal", [
+        ({}, None, None),
+        ({"stopReason": 7}, None, None),
+        ({"stopReason": "END_TURN", "stopDetails": None}, "END_TURN", None),
+        ({"stopReason": "END_TURN", "stopDetails": {}}, "END_TURN", None),
+        ({"stopReason": "END_TURN", "stopDetails": {"refusal": "no"}}, "END_TURN", None),
+        ({"stopReason": "X", "stopDetails": {"refusal": {}}}, "X", {"category": "", "explanation": ""}),
+        ({"stopReason": "X", "stopDetails": {"refusal": {"category": None, "explanation": None}}},
+         "X", {"category": "", "explanation": ""}),
+    ])
+    def test_metadata_frame_with_odd_payloads(self, aws_event_parser, payload, expected_reason, expected_refusal):
+        """
+        What it does: Verifies odd metadata payloads still yield a well-formed stop event.
+        Goal: Formatters must never have to guard against missing or mistyped fields.
+        """
+        events = aws_event_parser.feed(create_kiro_event_frame("metadataEvent", payload))
+        
+        print(f"Events: {events}")
+        assert events == [{"type": "stop", "data": {"stop_reason": expected_reason, "refusal": expected_refusal}}]
+    
+    def test_metering_frame_yields_usage(self, aws_event_parser):
+        """
+        What it does: Verifies a meteringEvent frame yields a usage event.
+        Goal: Kiro's payload starts with "unit", so the old `{"usage":` scan missed it and
+              credit usage was never reported.
+        """
+        events = aws_event_parser.feed(create_kiro_metering_frame(0.0421))
+        
+        print(f"Events: {events}")
+        assert events == [{"type": "usage", "data": 0.0421}]
+    
+    def test_context_usage_frame(self, aws_event_parser):
+        """
+        What it does: Verifies a contextUsageEvent frame yields a context_usage event.
+        Goal: Ensure token accounting still works on framed input.
+        """
+        events = aws_event_parser.feed(create_kiro_context_usage_frame(12.5))
+        assert events == [{"type": "context_usage", "data": 12.5}]
+    
+    def test_tool_frames_build_a_tool_call(self, aws_event_parser):
+        """
+        What it does: Verifies toolUseEvent frames are assembled into one tool call.
+        Goal: Ensure tool calls survive the move to frame-by-frame reading.
+        """
+        events = aws_event_parser.feed(create_kiro_tool_frames("read_file", "tooluse_1", '{"path": "README.md"}'))
+        tool_calls = aws_event_parser.get_tool_calls()
+        
+        print(f"Events: {events}, tool calls: {tool_calls}")
+        assert events == []
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["id"] == "tooluse_1"
+        assert tool_calls[0]["function"]["name"] == "read_file"
+        assert json.loads(tool_calls[0]["function"]["arguments"]) == {"path": "README.md"}
+    
+    def test_full_response_in_one_chunk(self, aws_event_parser):
+        """
+        What it does: Verifies a whole response fed at once yields every event in order.
+        Goal: Ensure several frames in one chunk are all read.
+        """
+        response = (
+            create_kiro_reasoning_frame("Let me ")
+            + create_kiro_reasoning_frame("think.")
+            + create_kiro_reasoning_signature_frame("SIG")
+            + create_kiro_content_frame("Answer")
+            + create_kiro_metadata_frame("END_TURN")
+            + create_kiro_context_usage_frame(1.5)
+            + create_kiro_metering_frame(0.05)
+        )
+        events = aws_event_parser.feed(response)
+        
+        print(f"Event types: {[e['type'] for e in events]}")
+        assert [e["type"] for e in events] == [
+            "reasoning", "reasoning", "reasoning_signature", "content", "stop", "context_usage", "usage",
+        ]
+
+
+class TestAwsEventStreamParserFraming:
+    """Tests for frame boundaries, detection of framed input, and damaged input."""
+    
+    def test_frames_split_at_every_possible_position(self):
+        """
+        What it does: Splits a response into two chunks at every byte position.
+        Goal: Network chunks do not respect frame boundaries; the result must not depend
+              on where the split falls.
+        """
+        response = (
+            create_kiro_reasoning_frame("thinking")
+            + create_kiro_content_frame("Hello")
+            + create_kiro_metadata_frame("END_TURN")
+        )
+        expected = AwsEventStreamParser().feed(response)
+        assert len(expected) == 3
+        
+        for split in range(1, len(response)):
+            parser = AwsEventStreamParser()
+            events = feed_all(parser, [response[:split], response[split:]])
+            assert events == expected, f"split at byte {split} changed the result"
+        print(f"Checked {len(response) - 1} split positions")
+    
+    def test_one_byte_at_a_time(self):
+        """
+        What it does: Feeds a response one byte per chunk.
+        Goal: The harshest chunking must still produce the same events.
+        """
+        response = create_kiro_content_frame("Hi") + create_kiro_tool_frames("t", "id1", '{"a": 1}')
+        parser = AwsEventStreamParser()
+        events = feed_all(parser, [response[i:i + 1] for i in range(len(response))])
+        
+        assert events == [{"type": "content", "data": "Hi"}]
+        assert json.loads(parser.get_tool_calls()[0]["function"]["arguments"]) == {"a": 1}
+    
+    def test_incomplete_frame_yields_nothing_until_complete(self):
+        """
+        What it does: Verifies no event appears before the whole frame has arrived.
+        Goal: A half-received payload must never be parsed.
+        """
+        frame = create_kiro_content_frame("Complete")
+        parser = AwsEventStreamParser()
+        
+        assert parser.feed(frame[:-1]) == []
+        assert parser.feed(frame[-1:]) == [{"type": "content", "data": "Complete"}]
+    
+    def test_fewer_than_twelve_bytes_waits_before_deciding(self):
+        """
+        What it does: Verifies the parser waits when it cannot yet tell framed from unframed.
+        Goal: A short first chunk of a real response must not be misread as text.
+        """
+        frame = create_kiro_content_frame("Later")
+        parser = AwsEventStreamParser()
+        
+        assert parser.feed(frame[:5]) == []
+        assert parser._framed is None
+        assert parser.feed(frame[5:]) == [{"type": "content", "data": "Later"}]
+        assert parser._framed is True
+    
+    def test_empty_chunk_is_harmless(self, aws_event_parser):
+        """
+        What it does: Verifies an empty chunk produces nothing and breaks nothing.
+        Goal: httpx can deliver empty chunks.
+        """
+        assert aws_event_parser.feed(b"") == []
+        assert aws_event_parser.feed(create_kiro_content_frame("ok")) == [{"type": "content", "data": "ok"}]
+    
+    def test_unframed_input_is_still_read(self, aws_event_parser):
+        """
+        What it does: Verifies plain JSON objects are still scanned as before.
+        Goal: Input that is not an event stream must keep working.
+        """
+        events = aws_event_parser.feed(b'{"content":"plain"}{"contextUsagePercentage":3.0}')
+        
+        print(f"Events: {events}")
+        assert events == [{"type": "content", "data": "plain"}, {"type": "context_usage", "data": 3.0}]
+        assert aws_event_parser._framed is False
+    
+    def test_zero_first_byte_with_bad_checksum_is_treated_as_text(self):
+        """
+        What it does: Verifies bytes that look like a prelude but fail its checksum are text.
+        Goal: Only a real prelude may switch the parser to frame reading.
+        """
+        fake_prelude = struct.pack(">III", 64, 10, 0xDEADBEEF)
+        parser = AwsEventStreamParser()
+        
+        events = parser.feed(fake_prelude + b'{"content":"found"}')
+        
+        assert parser._framed is False
+        assert events == [{"type": "content", "data": "found"}]
+    
+    @pytest.mark.parametrize("total_length, headers_length", [
+        (0, 0),            # shorter than the smallest possible frame
+        (15, 0),           # one byte short of the minimum
+        (16, 1),           # headers longer than the frame allows
+        (64 * 1024 * 1024, 0),  # larger than AWS allows
+    ])
+    def test_impossible_prelude_is_rejected(self, total_length, headers_length):
+        """
+        What it does: Verifies preludes with impossible lengths are not accepted.
+        Goal: A bad length must never make the parser wait for megabytes that will not come.
+        """
+        head = struct.pack(">II", total_length, headers_length)
+        prelude = head + struct.pack(">I", zlib.crc32(head))
+        
+        assert AwsEventStreamParser._read_prelude(prelude) is None
+    
+    def test_damaged_stream_falls_back_to_scanning(self):
+        """
+        What it does: Verifies that when a frame boundary is lost, the rest is scanned as text.
+        Goal: Damage in the middle must not throw away the remainder of the answer.
+        """
+        good = create_kiro_content_frame("before")
+        damaged = b"\x00\x00\x00\x40\x00\x00\x00\x05\x00\x00\x00\x00" + b'{"content":"after"}'
+        parser = AwsEventStreamParser()
+        
+        events = parser.feed(good + damaged)
+        
+        print(f"Events: {events}")
+        assert events == [{"type": "content", "data": "before"}, {"type": "content", "data": "after"}]
+        assert parser._framed is False
+    
+    def test_frame_with_invalid_json_is_skipped_and_reading_continues(self, aws_event_parser):
+        """
+        What it does: Verifies a frame whose payload is not JSON is skipped.
+        Goal: One bad frame must not stop the frames after it from being read.
+        """
+        response = (
+            create_kiro_event_frame("assistantResponseEvent", b'{"content": broken')
+            + create_kiro_content_frame("still here")
+        )
+        events = aws_event_parser.feed(response)
+        
+        assert events == [{"type": "content", "data": "still here"}]
+    
+    @pytest.mark.parametrize("payload", [b"[1, 2]", b'"text"', b"42", b"null", b""])
+    def test_frame_with_non_object_payload_is_skipped(self, aws_event_parser, payload):
+        """
+        What it does: Verifies a payload that is JSON but not an object yields nothing.
+        Goal: The parser must not raise on shapes it does not expect.
+        """
+        events = aws_event_parser.feed(create_kiro_event_frame("assistantResponseEvent", payload))
+        assert events == []
+    
+    def test_header_with_non_string_value_does_not_break_the_frame(self, aws_event_parser):
+        """
+        What it does: Verifies a frame with a non-string header is still processed.
+        Goal: Header parsing stops at an unknown value type instead of misreading the rest.
+        """
+        headers = bytes([5]) + b":flag" + b"\x00"  # boolean-true header: no value bytes follow
+        body = json.dumps({"content": "survived"}).encode()
+        total = 12 + len(headers) + len(body) + 4
+        head = struct.pack(">II", total, len(headers))
+        message = head + struct.pack(">I", zlib.crc32(head)) + headers + body
+        frame = message + struct.pack(">I", zlib.crc32(message))
+        
+        events = aws_event_parser.feed(frame)
+        
+        print(f"Events: {events}")
+        assert events == [{"type": "content", "data": "survived"}]
+    
+    def test_reset_clears_frame_state(self):
+        """
+        What it does: Verifies reset() forgets a half-received frame and the detected mode.
+        Goal: A reused parser must start clean.
+        """
+        parser = AwsEventStreamParser()
+        parser.feed(create_kiro_content_frame("x")[:20])
+        
+        parser.reset()
+        
+        assert parser._frame_buffer == b""
+        assert parser._framed is None
+        assert parser.feed(b'{"content":"text mode"}') == [{"type": "content", "data": "text mode"}]
+
+
+class TestAwsEventStreamParserFailuresAndUnknowns:
+    """Tests for failure frames and event types the gateway does not know."""
+    
+    def test_exception_frame_yields_exception_event(self, aws_event_parser):
+        """
+        What it does: Verifies an exception frame yields an exception event.
+        Goal: A failure Kiro reports after HTTP 200 must not be skipped.
+        """
+        frame = create_kiro_event_frame(
+            "throttlingException", {"message": "Too many requests"}, message_type="exception"
+        )
+        events = aws_event_parser.feed(frame)
+        
+        print(f"Events: {events}")
+        assert events == [{
+            "type": "exception",
+            "data": {"exception_type": "throttlingException", "message": "Too many requests"},
+        }]
+    
+    def test_exception_frame_with_non_json_payload_keeps_the_text(self, aws_event_parser):
+        """
+        What it does: Verifies an exception whose payload is not JSON keeps the raw text.
+        Goal: Whatever Kiro said must reach the logs and the client.
+        """
+        frame = create_kiro_event_frame("internalServerException", b"upstream exploded", message_type="exception")
+        events = aws_event_parser.feed(frame)
+        
+        assert events[0]["data"] == {"exception_type": "internalServerException", "message": "upstream exploded"}
+    
+    def test_exception_frame_with_empty_payload(self, aws_event_parser):
+        """
+        What it does: Verifies an exception with no payload still yields an event.
+        Goal: The failure itself matters even when no message comes with it.
+        """
+        frame = create_kiro_event_frame("serviceUnavailableException", b"", message_type="exception")
+        events = aws_event_parser.feed(frame)
+        
+        assert events[0]["type"] == "exception"
+        assert events[0]["data"]["exception_type"] == "serviceUnavailableException"
+    
+    def test_content_after_exception_is_still_parsed(self, aws_event_parser):
+        """
+        What it does: Verifies frames after an exception frame are still read.
+        Goal: The parser reports; deciding to stop is the caller's job.
+        """
+        response = (
+            create_kiro_event_frame("throttlingException", {"message": "slow down"}, message_type="exception")
+            + create_kiro_content_frame("tail")
+        )
+        events = aws_event_parser.feed(response)
+        
+        assert [e["type"] for e in events] == ["exception", "content"]
+    
+    def test_unknown_event_type_yields_nothing_and_is_remembered(self, aws_event_parser):
+        """
+        What it does: Verifies an unknown event type produces no event and is recorded.
+        Goal: Unknown frames must be visible in the log once, not silently dropped forever
+              and not logged on every frame.
+        """
+        frame = create_kiro_event_frame("citationEvent", {"link": "https://example.com"})
+        
+        assert aws_event_parser.feed(frame) == []
+        assert aws_event_parser.feed(frame) == []
+        assert aws_event_parser._unhandled_event_types == {"citationEvent"}
+    
+    def test_unknown_event_type_does_not_disturb_known_ones(self, aws_event_parser):
+        """
+        What it does: Verifies known frames around an unknown one are read normally.
+        Goal: A new Kiro event type must not break existing behaviour.
+        """
+        response = (
+            create_kiro_content_frame("a")
+            + create_kiro_event_frame("somethingNewEvent", {"x": 1})
+            + create_kiro_content_frame("b")
+        )
+        events = aws_event_parser.feed(response)
+        
+        assert events == [{"type": "content", "data": "a"}, {"type": "content", "data": "b"}]
+    
+    def test_event_recognised_by_payload_when_type_header_is_unfamiliar(self, aws_event_parser):
+        """
+        What it does: Verifies a known payload shape is read even under an unfamiliar event type.
+        Goal: If Kiro renames an event but keeps its payload, text must not disappear.
+        """
+        frame = create_kiro_event_frame("assistantResponseEventV2", {"content": "renamed"})
+        
+        assert aws_event_parser.feed(frame) == [{"type": "content", "data": "renamed"}]
+
+
+class TestAwsEventStreamParserRealKiroResponse:
+    """Tests against a response recorded from the real Kiro API."""
+    
+    def test_real_refusal_response_is_read(self, aws_event_parser):
+        """
+        What it does: Parses a real Kiro response in which claude-opus-5 declined a request.
+        Goal: Prove the frame reader agrees with what Kiro actually sends, byte for byte.
+        """
+        events = aws_event_parser.feed(REAL_KIRO_REFUSAL_RESPONSE)
+        
+        print(f"Events: {events}")
+        assert len(events) == 2
+        assert events[0]["type"] == "stop"
+        assert events[0]["data"]["stop_reason"] == "CONTENT_FILTERED"
+        assert events[0]["data"]["refusal"]["category"] == "REASONING_EXTRACTION"
+        assert events[0]["data"]["refusal"]["explanation"].startswith("The selected model cannot continue")
+        assert events[1]["type"] == "context_usage"
+        assert events[1]["data"] == pytest.approx(0.7768, abs=1e-4)
+        assert aws_event_parser._framed is True
+        assert aws_event_parser._unhandled_event_types == set()
+    
+    def test_real_response_split_at_every_position(self):
+        """
+        What it does: Splits the real response at every byte and compares the results.
+        Goal: Real bytes, every possible network chunking, one result.
+        """
+        expected = AwsEventStreamParser().feed(REAL_KIRO_REFUSAL_RESPONSE)
+        
+        for split in range(1, len(REAL_KIRO_REFUSAL_RESPONSE)):
+            parser = AwsEventStreamParser()
+            events = feed_all(parser, [REAL_KIRO_REFUSAL_RESPONSE[:split], REAL_KIRO_REFUSAL_RESPONSE[split:]])
+            assert events == expected, f"split at byte {split} changed the result"
+    
+    def test_test_helper_builds_frames_like_kiro(self):
+        """
+        What it does: Rebuilds the first real frame with the test helper and compares bytes.
+        Goal: The helper every other framed test relies on must produce exactly what
+              Kiro puts on the wire - otherwise those tests prove nothing.
+        """
+        (first_frame_length,) = struct.unpack_from(">I", REAL_KIRO_REFUSAL_RESPONSE)
+        real_frame = REAL_KIRO_REFUSAL_RESPONSE[:first_frame_length]
+        headers_length = struct.unpack_from(">I", real_frame, 4)[0]
+        payload = real_frame[12 + headers_length:-4]
+        
+        rebuilt = create_kiro_event_frame("metadataEvent", payload)
+        
+        assert rebuilt == real_frame

@@ -2519,3 +2519,374 @@ class TestCountTokensEndpoint:
         assert data["input_tokens"] > 0
         
         print("✅ max_tokens is NOT required for count_tokens")
+
+# =============================================================================
+# System-role messages and native reasoning through the endpoint
+# =============================================================================
+
+from conftest import (
+    create_kiro_content_frame,
+    create_kiro_context_usage_frame,
+    create_kiro_metadata_frame,
+    create_kiro_reasoning_frame,
+    create_kiro_reasoning_signature_frame,
+)
+
+
+def _kiro_stream_response(frames: bytes) -> AsyncMock:
+    """Creates a mock successful Kiro response that streams the given framed bytes."""
+    response = AsyncMock()
+    response.status_code = 200
+    response.aclose = AsyncMock()
+    
+    async def aiter_bytes():
+        yield frames
+    
+    response.aiter_bytes = aiter_bytes
+    return response
+
+
+def _kiro_error_response(status_code: int, message: str) -> AsyncMock:
+    """Creates a mock Kiro error response with the given message."""
+    response = AsyncMock()
+    response.status_code = status_code
+    response.aread = AsyncMock(
+        return_value=json.dumps({"message": message, "reason": "REQUEST_BODY_INVALID"}).encode()
+    )
+    response.aclose = AsyncMock()
+    return response
+
+
+def _fake_http_client(responses: list, sent_payloads: list) -> MagicMock:
+    """
+    Creates a stand-in for KiroHttpClient that answers with the given responses in order
+    and records a snapshot of every payload it is asked to send.
+    """
+    remaining = list(responses)
+    
+    async def request_with_retry(method, url, payload, stream=False, **kwargs):
+        sent_payloads.append(json.loads(json.dumps(payload)))
+        return remaining.pop(0)
+    
+    client = MagicMock()
+    client.request_with_retry = AsyncMock(side_effect=request_with_retry)
+    client.close = AsyncMock()
+    client.client = AsyncMock()
+    return client
+
+
+ANSWER_FRAMES = (
+    create_kiro_reasoning_frame("Counting.")
+    + create_kiro_reasoning_signature_frame("SIG==")
+    + create_kiro_content_frame("381")
+    + create_kiro_metadata_frame("END_TURN")
+    + create_kiro_context_usage_frame(1.0)
+)
+
+
+class TestMessagesSystemRoleInConversation:
+    """Tests that /v1/messages accepts system-role messages inside `messages`."""
+    
+    def test_accepts_effort_only_system_message(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Posts the exact shape the pi SDK sends for claude-opus-5 - an effort-only
+                      system message as the last entry of `messages`.
+        Purpose: This request used to be rejected with 422
+                 ("Input should be 'user' or 'assistant'") before anything reached Kiro.
+        """
+        print("Action: POST /v1/messages with an effort-only system message...")
+        response = test_client.post(
+            "/v1/messages?beta=true",
+            headers={"x-api-key": valid_proxy_api_key},
+            json={
+                "model": "claude-opus-5",
+                "max_tokens": 1024,
+                "thinking": {
+                    "type": "adaptive",
+                    "display": "summarized",
+                    "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+                },
+                "output_config": {"effort": "high"},
+                "betas": ["mid-conversation-output-config-2026-07-01", "thinking-binding-controls-2026-08-01"],
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
+                    {"role": "system", "content": [], "output_config": {"effort": "high"}},
+                ],
+            },
+        )
+        
+        print(f"Status: {response.status_code}")
+        assert response.status_code != 422
+    
+    def test_accepts_text_system_message(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Posts a system-role message with instruction text inside `messages`.
+        Purpose: Claude Code and newer pi versions send operator instructions this way.
+        """
+        response = test_client.post(
+            "/v1/messages",
+            headers={"x-api-key": valid_proxy_api_key},
+            json={
+                "model": "claude-opus-5",
+                "max_tokens": 1024,
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                    {"role": "system", "content": "Terse mode enabled."},
+                ],
+            },
+        )
+        
+        print(f"Status: {response.status_code}")
+        assert response.status_code != 422
+    
+    def test_accepts_tool_change_blocks(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Posts a system-role message with tool_addition / tool_removal blocks and
+                      deferred tools, as the pi SDK does when the tool set changes mid-session.
+        Purpose: Ensure the whole tool-change shape passes validation.
+        """
+        response = test_client.post(
+            "/v1/messages",
+            headers={"x-api-key": valid_proxy_api_key},
+            json={
+                "model": "claude-opus-5",
+                "max_tokens": 1024,
+                "tools": [
+                    {"name": "read_file", "description": "Read", "input_schema": {"type": "object", "properties": {}}},
+                    {"name": "__pi_deferred_placeholder__",
+                     "description": "Reserved placeholder. Never available. Never call this.",
+                     "input_schema": {"type": "object", "properties": {}, "required": []},
+                     "defer_loading": True},
+                    {"name": "web_fetch", "description": "Fetch", "defer_loading": True,
+                     "input_schema": {"type": "object", "properties": {}}},
+                ],
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                    {"role": "system", "content": [
+                        {"type": "text", "text": "Tools changed."},
+                        {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "web_fetch"}},
+                        {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "read_file"}},
+                    ]},
+                ],
+            },
+        )
+        
+        print(f"Status: {response.status_code}")
+        assert response.status_code != 422
+    
+    def test_still_rejects_unknown_role(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Verifies a role the Anthropic API does not have is still rejected.
+        Purpose: Accepting "system" must not turn role validation off altogether.
+        """
+        response = test_client.post(
+            "/v1/messages",
+            headers={"x-api-key": valid_proxy_api_key},
+            json={
+                "model": "claude-opus-5",
+                "max_tokens": 1024,
+                "messages": [{"role": "tool", "content": "Hello"}],
+            },
+        )
+        
+        assert response.status_code == 422
+
+
+class TestMessagesNativeReasoningEndToEnd:
+    """Tests of /v1/messages from request to response with the Kiro call replaced by a stand-in."""
+    
+    def test_effort_from_system_message_reaches_kiro_and_reasoning_comes_back(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Sends the pi SDK's claude-opus-5 request and checks what goes to Kiro
+                      and what comes back.
+        Purpose: The level chosen in the client (carried by the system message) must become
+                 Kiro's effort, and Kiro's reasoning must return as a thinking block.
+        """
+        sent = []
+        fake_client = _fake_http_client([_kiro_stream_response(ANSWER_FRAMES)], sent)
+        
+        with patch("kiro.routes_anthropic.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/messages?beta=true",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={
+                    "model": "claude-opus-5",
+                    "max_tokens": 1024,
+                    "thinking": {"type": "adaptive", "display": "summarized"},
+                    "output_config": {"effort": "high"},
+                    "messages": [
+                        {"role": "user", "content": "How many?"},
+                        {"role": "system", "content": [], "output_config": {"effort": "max"}},
+                    ],
+                },
+            )
+        
+        print(f"Status: {response.status_code}, sent settings: {sent[0].get('additionalModelRequestFields')}")
+        assert response.status_code == 200
+        assert len(sent) == 1
+        assert sent[0]["additionalModelRequestFields"] == {
+            "thinking": {"type": "adaptive", "display": "summarized"},
+            "output_config": {"effort": "max"},
+        }
+        current = sent[0]["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+        assert "thinking_mode" not in current
+        assert "Extended Thinking Mode" not in current
+        
+        body = response.json()
+        assert body["content"] == [
+            {"type": "thinking", "thinking": "Counting.", "signature": "SIG=="},
+            {"type": "text", "text": "381"},
+        ]
+        assert body["stop_reason"] == "end_turn"
+    
+    def test_streaming_response_carries_thinking_block(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Same request in streaming mode.
+        Purpose: Streaming and non-streaming must behave alike.
+        """
+        sent = []
+        fake_client = _fake_http_client([_kiro_stream_response(ANSWER_FRAMES)], sent)
+        
+        with patch("kiro.routes_anthropic.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={
+                    "model": "claude-sonnet-5",
+                    "max_tokens": 1024,
+                    "stream": True,
+                    "thinking": {"type": "adaptive"},
+                    "output_config": {"effort": "low"},
+                    "messages": [{"role": "user", "content": "How many?"}],
+                },
+            )
+        
+        text = response.text
+        print(f"Status: {response.status_code}, body length: {len(text)}")
+        assert response.status_code == 200
+        assert sent[0]["additionalModelRequestFields"]["output_config"] == {"effort": "low"}
+        assert '"type": "thinking_delta", "thinking": "Counting."' in text
+        assert '"type": "signature_delta", "signature": "SIG=="' in text
+        assert '"type": "text_delta", "text": "381"' in text
+        assert '"stop_reason": "end_turn"' in text
+    
+    def test_model_without_native_reasoning_is_resent_without_settings(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Lets the stand-in reject the settings the way Kiro does for
+                      claude-haiku-4.5, then answer normally.
+        Purpose: A reasoning level chosen for a model that has none must not fail the request.
+        """
+        sent = []
+        fake_client = _fake_http_client([
+            _kiro_error_response(400, "additionalModelRequestFields is not supported for this model"),
+            _kiro_stream_response(create_kiro_content_frame("hello") + create_kiro_context_usage_frame(1.0)),
+        ], sent)
+        
+        with patch("kiro.routes_anthropic.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={
+                    "model": "claude-haiku-4.5",
+                    "max_tokens": 1024,
+                    "thinking": {"type": "adaptive"},
+                    "output_config": {"effort": "high"},
+                    "messages": [{"role": "user", "content": "Hi"}],
+                },
+            )
+        
+        print(f"Status: {response.status_code}, sends: {len(sent)}")
+        assert response.status_code == 200
+        assert len(sent) == 2
+        assert "additionalModelRequestFields" in sent[0]
+        assert "additionalModelRequestFields" not in sent[1]
+        assert response.json()["content"] == [{"type": "text", "text": "hello"}]
+    
+    def test_refusal_is_reported_to_the_client(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Lets the stand-in decline the request the way Kiro does.
+        Purpose: The client must get stop_reason "refusal" with Kiro's explanation instead
+                 of an empty message.
+        """
+        frames = create_kiro_metadata_frame(
+            "CONTENT_FILTERED", "REASONING_EXTRACTION", "The selected model cannot continue this conversation."
+        ) + create_kiro_context_usage_frame(0.7)
+        sent = []
+        fake_client = _fake_http_client([_kiro_stream_response(frames)], sent)
+        
+        with patch("kiro.routes_anthropic.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={"model": "claude-opus-5", "max_tokens": 1024, "messages": [{"role": "user", "content": "Hi"}]},
+            )
+        
+        body = response.json()
+        print(f"Body: {body}")
+        assert response.status_code == 200
+        assert body["stop_reason"] == "refusal"
+        assert body["stop_details"]["category"] == "reasoning_extraction"
+        assert body["stop_details"]["explanation"] == "The selected model cannot continue this conversation."
+    
+    def test_unrelated_400_reaches_the_client_once(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Lets the stand-in answer a 400 that has nothing to do with the settings.
+        Purpose: Such an error must be reported to the client and must not be retried.
+        """
+        sent = []
+        fake_client = _fake_http_client([_kiro_error_response(400, "Improperly formed request.")], sent)
+        
+        with patch("kiro.routes_anthropic.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={
+                    "model": "claude-opus-5",
+                    "max_tokens": 1024,
+                    "thinking": {"type": "adaptive"},
+                    "output_config": {"effort": "high"},
+                    "messages": [{"role": "user", "content": "Hi"}],
+                },
+            )
+        
+        print(f"Status: {response.status_code}, sends: {len(sent)}")
+        assert response.status_code == 400
+        assert len(sent) == 1
+        assert response.json()["type"] == "error"
+
+
+class TestMessagesFailureInsideStream:
+    """Tests for a failure that happens after the streaming response has started."""
+    
+    def test_kiro_failure_frame_is_reported_to_the_client(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Lets the stand-in start answering and then report a failure, the way
+                      Kiro does after it has already answered HTTP 200.
+        Purpose: The client must receive an error event with Kiro's message instead of an
+                 answer that silently stops.
+        """
+        from conftest import create_kiro_event_frame
+        
+        frames = (
+            create_kiro_content_frame("Partial ans")
+            + create_kiro_event_frame("throttlingException", {"message": "Too many requests"}, message_type="exception")
+        )
+        sent = []
+        fake_client = _fake_http_client([_kiro_stream_response(frames)], sent)
+        
+        with patch("kiro.routes_anthropic.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={"model": "claude-opus-5", "max_tokens": 100, "stream": True,
+                      "messages": [{"role": "user", "content": "Hi"}]},
+            )
+        
+        text = response.text
+        print(f"Body: {text[-400:]}")
+        assert response.status_code == 200
+        assert '"text": "Partial ans"' in text
+        assert "event: error" in text
+        assert "throttlingException" in text
+        assert "Too many requests" in text
+        assert "event: message_stop" not in text

@@ -29,11 +29,39 @@ Contains classes and functions for:
 
 import json
 import re
-from typing import Any, Dict, List, Optional
+import struct
+import zlib
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from loguru import logger
 
 from kiro.utils import generate_tool_call_id
+
+
+# ==================================================================================================
+# AWS Event Stream Framing
+# ==================================================================================================
+
+# A frame is: prelude (total length, headers length, CRC32 of those two), headers, payload,
+# CRC32 of the whole message.
+EVENT_STREAM_PRELUDE_LENGTH = 12
+EVENT_STREAM_MESSAGE_CRC_LENGTH = 4
+EVENT_STREAM_MIN_FRAME_LENGTH = EVENT_STREAM_PRELUDE_LENGTH + EVENT_STREAM_MESSAGE_CRC_LENGTH
+
+# Upper bound used only to tell a real prelude from arbitrary bytes. AWS caps a frame at 16 MB,
+# which also guarantees that the first byte of every frame is zero.
+EVENT_STREAM_MAX_FRAME_LENGTH = 16 * 1024 * 1024
+
+# Header value type for strings - the only type Kiro uses.
+EVENT_STREAM_HEADER_TYPE_STRING = 7
+
+# Event types carried in the `:event-type` header
+EVENT_TYPE_REASONING = "reasoningContentEvent"
+EVENT_TYPE_METADATA = "metadataEvent"
+EVENT_TYPE_METERING = "meteringEvent"
+
+# Values of the `:message-type` header that report a failure instead of an event
+EVENT_STREAM_FAILURE_MESSAGE_TYPES = ("exception", "error")
 
 
 def find_matching_brace(text: str, start_pos: int) -> int:
@@ -212,19 +240,30 @@ class AwsEventStreamParser:
     """
     Parser for AWS Event Stream format.
     
-    AWS returns events in binary format with :message-type...event delimiters.
-    This class extracts JSON events from the stream and converts them to a convenient format.
+    Kiro answers with a binary stream of frames. Each frame has headers - `:message-type`
+    (event or exception), `:event-type` (assistantResponseEvent, toolUseEvent,
+    reasoningContentEvent, metadataEvent, ...) - and a JSON payload.
     
-    Supported event types:
+    The parser reads frame by frame and dispatches on the event type. Nothing is dropped
+    silently: a frame that reports a failure becomes an "exception" event, and an event
+    type the gateway does not know is logged once.
+    
+    Input that is not framed (plain JSON objects one after another) is still accepted and
+    scanned for known payload shapes, as before.
+    
+    Events produced by feed():
     - content: Text content of response
-    - tool_start: Start of tool call (name, toolUseId)
-    - tool_input: Continuation of input for tool call
-    - tool_stop: End of tool call
+    - reasoning: A piece of the model's own reasoning text
+    - reasoning_signature: Signature that closes a reasoning block
+    - stop: Why the model stopped ({"stop_reason": ..., "refusal": {...} | None})
     - usage: Credit consumption information
     - context_usage: Context usage percentage
+    - exception: A failure Kiro reported inside the stream
+    
+    Tool calls (toolUseEvent frames) are accumulated and returned by get_tool_calls().
     
     Attributes:
-        buffer: Buffer for accumulating data
+        buffer: Buffer for accumulating unframed text
         last_content: Last processed content (for deduplication)
         current_tool_call: Current incomplete tool call
         tool_calls: List of completed tool calls
@@ -254,10 +293,253 @@ class AwsEventStreamParser:
         self.last_content: Optional[str] = None  # For deduplicating repeating content
         self.current_tool_call: Optional[Dict[str, Any]] = None
         self.tool_calls: List[Dict[str, Any]] = []
+        
+        # Framed input: bytes not yet forming a whole frame, and whether the input is
+        # framed at all (None until enough bytes arrived to tell)
+        self._frame_buffer: bytes = b""
+        self._framed: Optional[bool] = None
+        self._unhandled_event_types: Set[str] = set()
     
     def feed(self, chunk: bytes) -> List[Dict[str, Any]]:
         """
         Adds chunk to buffer and returns parsed events.
+        
+        Args:
+            chunk: Bytes of data from stream
+        
+        Returns:
+            List of events in {"type": str, "data": Any} format
+        """
+        if self._framed is None:
+            self._frame_buffer += chunk
+            self._framed = self._detect_framing(self._frame_buffer)
+            if self._framed is None:
+                return []  # not enough bytes to tell yet
+            if not self._framed:
+                pending, self._frame_buffer = self._frame_buffer, b""
+                return self._feed_text(pending)
+            return self._feed_frames()
+        
+        if self._framed:
+            self._frame_buffer += chunk
+            return self._feed_frames()
+        
+        return self._feed_text(chunk)
+    
+    @staticmethod
+    def _read_prelude(data: bytes) -> Optional[Tuple[int, int]]:
+        """
+        Reads and checks the 12-byte prelude of a frame.
+        
+        Args:
+            data: Bytes starting at a frame boundary (at least 12 of them)
+        
+        Returns:
+            (total frame length, headers length), or None if this is not a valid prelude
+        """
+        total_length, headers_length, prelude_crc = struct.unpack_from(">III", data)
+        if not EVENT_STREAM_MIN_FRAME_LENGTH <= total_length <= EVENT_STREAM_MAX_FRAME_LENGTH:
+            return None
+        if headers_length > total_length - EVENT_STREAM_MIN_FRAME_LENGTH:
+            return None
+        if zlib.crc32(data[:8]) != prelude_crc:
+            return None
+        return total_length, headers_length
+    
+    def _detect_framing(self, data: bytes) -> Optional[bool]:
+        """
+        Tells whether the input is a framed AWS event stream.
+        
+        Args:
+            data: Everything received so far
+        
+        Returns:
+            True for framed input, False for plain text, None if more bytes are needed
+        """
+        if not data:
+            return None
+        # Every frame is shorter than 16 MB, so its length starts with a zero byte.
+        # JSON text never starts with one.
+        if data[0] != 0:
+            return False
+        if len(data) < EVENT_STREAM_PRELUDE_LENGTH:
+            return None
+        return self._read_prelude(data) is not None
+    
+    @staticmethod
+    def _parse_frame_headers(header_bytes: bytes) -> Dict[str, str]:
+        """
+        Parses the headers of a frame.
+        
+        Each header is: name length (1 byte), name, value type (1 byte), and for string
+        values a 2-byte length followed by the value. Parsing stops at the first value that
+        is not a string - Kiro sends none, and their lengths differ by type.
+        
+        Args:
+            header_bytes: Header section of a frame
+        
+        Returns:
+            Header names mapped to their string values
+        """
+        headers: Dict[str, str] = {}
+        position = 0
+        try:
+            while position < len(header_bytes):
+                name_length = header_bytes[position]
+                position += 1
+                name = header_bytes[position:position + name_length].decode("utf-8", errors="replace")
+                position += name_length
+                value_type = header_bytes[position]
+                position += 1
+                if value_type != EVENT_STREAM_HEADER_TYPE_STRING:
+                    break
+                (value_length,) = struct.unpack_from(">H", header_bytes, position)
+                position += 2
+                headers[name] = header_bytes[position:position + value_length].decode("utf-8", errors="replace")
+                position += value_length
+        except (IndexError, struct.error) as error:
+            logger.warning(f"Malformed headers in Kiro response frame: {error}")
+        return headers
+    
+    def _feed_frames(self) -> List[Dict[str, Any]]:
+        """
+        Extracts every complete frame from the frame buffer and returns its events.
+        
+        Returns:
+            List of events in {"type": str, "data": Any} format
+        """
+        events: List[Dict[str, Any]] = []
+        
+        while len(self._frame_buffer) >= EVENT_STREAM_PRELUDE_LENGTH:
+            prelude = self._read_prelude(self._frame_buffer)
+            if prelude is None:
+                # Lost the frame boundary. Carry on with the text scanner rather than
+                # throw the rest of the answer away.
+                logger.warning(
+                    "Kiro response stopped being a valid event stream; "
+                    "scanning the rest for known payloads."
+                )
+                self._framed = False
+                pending, self._frame_buffer = self._frame_buffer, b""
+                events.extend(self._feed_text(pending))
+                return events
+            
+            total_length, headers_length = prelude
+            if len(self._frame_buffer) < total_length:
+                break  # frame not complete yet
+            
+            frame = self._frame_buffer[:total_length]
+            self._frame_buffer = self._frame_buffer[total_length:]
+            
+            headers_end = EVENT_STREAM_PRELUDE_LENGTH + headers_length
+            headers = self._parse_frame_headers(frame[EVENT_STREAM_PRELUDE_LENGTH:headers_end])
+            payload = frame[headers_end:total_length - EVENT_STREAM_MESSAGE_CRC_LENGTH]
+            events.extend(self._process_frame(headers, payload))
+        
+        return events
+    
+    def _process_frame(self, headers: Dict[str, str], payload: bytes) -> List[Dict[str, Any]]:
+        """
+        Converts one frame into events.
+        
+        Args:
+            headers: Frame headers
+            payload: Frame payload (JSON)
+        
+        Returns:
+            Events produced by the frame (usually zero or one)
+        """
+        message_type = headers.get(":message-type", "event")
+        payload_text = payload.decode("utf-8", errors="replace")
+        
+        if message_type in EVENT_STREAM_FAILURE_MESSAGE_TYPES:
+            failure_type = headers.get(":exception-type") or headers.get(":error-code") or "unknown"
+            message = headers.get(":error-message", "")
+            try:
+                data = json.loads(payload_text) if payload_text else {}
+                if isinstance(data, dict):
+                    message = data.get("message") or data.get("Message") or message
+            except json.JSONDecodeError:
+                message = message or payload_text
+            return [{"type": "exception", "data": {"exception_type": failure_type, "message": message or payload_text}}]
+        
+        event_type = headers.get(":event-type", "")
+        
+        try:
+            data = json.loads(payload_text) if payload_text else {}
+        except json.JSONDecodeError:
+            logger.warning(f"Failed to parse JSON in Kiro '{event_type}' frame: {payload_text[:100]}")
+            return []
+        
+        if not isinstance(data, dict):
+            return []
+        
+        if event_type == EVENT_TYPE_REASONING:
+            events: List[Dict[str, Any]] = []
+            if isinstance(data.get("text"), str) and data["text"]:
+                events.append({"type": "reasoning", "data": data["text"]})
+            if isinstance(data.get("signature"), str) and data["signature"]:
+                events.append({"type": "reasoning_signature", "data": data["signature"]})
+            return events
+        
+        if event_type == EVENT_TYPE_METADATA:
+            return [self._process_metadata_event(data)]
+        
+        if event_type == EVENT_TYPE_METERING:
+            return [{"type": "usage", "data": data.get("usage", 0)}]
+        
+        # Everything else is recognised by the shape of its payload, exactly as for
+        # unframed input - text, tool calls, context usage.
+        for pattern, legacy_type in self.EVENT_PATTERNS:
+            if payload_text.startswith(pattern):
+                event = self._process_event(data, legacy_type)
+                return [event] if event else []
+        
+        if event_type not in self._unhandled_event_types:
+            self._unhandled_event_types.add(event_type)
+            logger.warning(
+                f"Kiro sent an event the gateway does not handle: type='{event_type}', "
+                f"fields={sorted(data.keys())}. It is ignored; if responses look incomplete, "
+                f"this is the place to look."
+            )
+        return []
+    
+    @staticmethod
+    def _process_metadata_event(data: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Converts a metadataEvent payload into a "stop" event.
+        
+        Kiro reports why the model stopped here: END_TURN, TOOL_USE, MAX_TOKENS,
+        CONTENT_FILTERED. When the request was declined, `stopDetails.refusal` carries the
+        category and an explanation for the user.
+        
+        Args:
+            data: Payload of the metadataEvent frame
+        
+        Returns:
+            Event {"type": "stop", "data": {"stop_reason": str | None, "refusal": dict | None}}
+        """
+        refusal: Optional[Dict[str, str]] = None
+        stop_details = data.get("stopDetails")
+        if isinstance(stop_details, dict) and isinstance(stop_details.get("refusal"), dict):
+            raw_refusal = stop_details["refusal"]
+            refusal = {
+                "category": str(raw_refusal.get("category") or ""),
+                "explanation": str(raw_refusal.get("explanation") or ""),
+            }
+        
+        stop_reason = data.get("stopReason")
+        return {
+            "type": "stop",
+            "data": {
+                "stop_reason": stop_reason if isinstance(stop_reason, str) else None,
+                "refusal": refusal,
+            },
+        }
+    
+    def _feed_text(self, chunk: bytes) -> List[Dict[str, Any]]:
+        """
+        Scans unframed input for known JSON payloads.
         
         Args:
             chunk: Bytes of data from stream
@@ -567,3 +849,5 @@ class AwsEventStreamParser:
         self.last_content = None
         self.current_tool_call = None
         self.tool_calls = []
+        self._frame_buffer = b""
+        self._framed = None

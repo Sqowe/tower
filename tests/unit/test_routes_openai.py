@@ -1998,3 +1998,413 @@ class TestChatCompletionsLegacyMode:
         
         assert failover_enabled is False
         print("✅ Legacy mode correctly skips failover loop")
+
+# =============================================================================
+# Native reasoning through the endpoint
+# =============================================================================
+
+from conftest import (
+    create_kiro_content_frame,
+    create_kiro_context_usage_frame,
+    create_kiro_metadata_frame,
+    create_kiro_metering_frame,
+    create_kiro_reasoning_frame,
+    create_kiro_reasoning_signature_frame,
+)
+
+
+def _kiro_stream_response(frames: bytes) -> AsyncMock:
+    """Creates a mock successful Kiro response that streams the given framed bytes."""
+    response = AsyncMock()
+    response.status_code = 200
+    response.aclose = AsyncMock()
+    
+    async def aiter_bytes():
+        yield frames
+    
+    response.aiter_bytes = aiter_bytes
+    return response
+
+
+def _kiro_error_response(status_code: int, message: str) -> AsyncMock:
+    """Creates a mock Kiro error response with the given message."""
+    response = AsyncMock()
+    response.status_code = status_code
+    response.aread = AsyncMock(
+        return_value=json.dumps({"message": message, "reason": "REQUEST_BODY_INVALID"}).encode()
+    )
+    response.aclose = AsyncMock()
+    return response
+
+
+def _fake_http_client(responses: list, sent_payloads: list) -> MagicMock:
+    """
+    Creates a stand-in for KiroHttpClient that answers with the given responses in order
+    and records a snapshot of every payload it is asked to send.
+    """
+    remaining = list(responses)
+    
+    async def request_with_retry(method, url, payload, stream=False, **kwargs):
+        sent_payloads.append(json.loads(json.dumps(payload)))
+        return remaining.pop(0)
+    
+    client = MagicMock()
+    client.request_with_retry = AsyncMock(side_effect=request_with_retry)
+    client.close = AsyncMock()
+    client.client = AsyncMock()
+    return client
+
+
+REASONED_ANSWER_FRAMES = (
+    create_kiro_reasoning_frame("Counting.")
+    + create_kiro_reasoning_signature_frame("SIG==")
+    + create_kiro_content_frame("381")
+    + create_kiro_metadata_frame("END_TURN")
+    + create_kiro_context_usage_frame(1.0)
+    + create_kiro_metering_frame(0.09)
+)
+
+
+class TestChatCompletionsReasoningEffortValidation:
+    """Tests for reasoning_effort validation on /v1/chat/completions."""
+    
+    @pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    def test_accepts_every_level_a_client_can_send(self, test_client, valid_proxy_api_key, effort):
+        """
+        What it does: Posts each reasoning_effort value.
+        Purpose: "max" used to be rejected with 422; the pi SDK sends it for its top level.
+        """
+        response = test_client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+            json={
+                "model": "claude-opus-5",
+                "reasoning_effort": effort,
+                "messages": [{"role": "user", "content": "Hello"}],
+            },
+        )
+        
+        print(f"reasoning_effort={effort!r} -> {response.status_code}")
+        assert response.status_code != 422
+    
+    def test_rejects_unknown_level(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Posts a reasoning_effort value that does not exist.
+        Purpose: Accepting "max" must not turn validation off.
+        """
+        response = test_client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+            json={
+                "model": "claude-opus-5",
+                "reasoning_effort": "ultra",
+                "messages": [{"role": "user", "content": "Hello"}],
+            },
+        )
+        
+        assert response.status_code == 422
+
+
+class TestChatCompletionsNativeReasoningEndToEnd:
+    """Tests of /v1/chat/completions from request to response with the Kiro call replaced by a stand-in."""
+    
+    @pytest.mark.parametrize("effort, expected", [
+        ("minimal", {"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": "low"}}),
+        ("high", {"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": "high"}}),
+        ("max", {"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": "max"}}),
+        ("none", {"thinking": {"type": "disabled"}}),
+    ])
+    def test_reasoning_effort_reaches_kiro(self, test_client, valid_proxy_api_key, effort, expected):
+        """
+        What it does: Sends each kind of level and checks the settings that go to Kiro.
+        Purpose: The level chosen in the client must become Kiro's own thinking setting,
+                 and fake reasoning must not be added on top of it.
+        """
+        sent = []
+        fake_client = _fake_http_client([_kiro_stream_response(REASONED_ANSWER_FRAMES)], sent)
+        
+        with patch("kiro.routes_openai.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={
+                    "model": "claude-opus-5",
+                    "reasoning_effort": effort,
+                    "messages": [
+                        {"role": "system", "content": "You are careful."},
+                        {"role": "user", "content": "How many?"},
+                    ],
+                },
+            )
+        
+        print(f"{effort!r} -> {sent[0].get('additionalModelRequestFields')}")
+        assert response.status_code == 200
+        assert sent[0]["additionalModelRequestFields"] == expected
+        current = sent[0]["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+        assert "thinking_mode" not in current
+        assert "Extended Thinking Mode" not in current
+    
+    def test_no_reasoning_effort_sends_no_settings(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Sends a request without reasoning_effort to a model that reasons natively.
+        Purpose: Nothing is sent, and fake reasoning is not injected either - its instructions
+                 get claude-opus-5 requests declined by Kiro.
+        """
+        sent = []
+        fake_client = _fake_http_client([_kiro_stream_response(REASONED_ANSWER_FRAMES)], sent)
+        
+        with patch("kiro.routes_openai.KiroHttpClient", return_value=fake_client):
+            with patch("kiro.converters_core.FAKE_REASONING_ENABLED", True):
+                response = test_client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                    json={"model": "claude-opus-5", "messages": [{"role": "user", "content": "How many?"}]},
+                )
+        
+        assert response.status_code == 200
+        assert "additionalModelRequestFields" not in sent[0]
+        current = sent[0]["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+        assert "thinking_mode" not in current
+        assert "Extended Thinking Mode" not in current
+    
+    def test_non_streaming_response_carries_reasoning(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Checks the non-streaming response built from Kiro's reasoning frames.
+        Purpose: Kiro's reasoning must return as reasoning_content, and credit usage must
+                 be reported.
+        """
+        sent = []
+        fake_client = _fake_http_client([_kiro_stream_response(REASONED_ANSWER_FRAMES)], sent)
+        
+        with patch("kiro.routes_openai.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={
+                    "model": "claude-opus-5",
+                    "reasoning_effort": "high",
+                    "messages": [{"role": "user", "content": "How many?"}],
+                },
+            )
+        
+        body = response.json()
+        print(f"Choice: {body['choices'][0]}, usage: {body['usage']}")
+        assert response.status_code == 200
+        assert body["choices"][0]["message"]["content"] == "381"
+        assert body["choices"][0]["message"]["reasoning_content"] == "Counting."
+        assert body["choices"][0]["finish_reason"] == "stop"
+        assert body["usage"]["credits_used"] == 0.09
+    
+    def test_streaming_response_carries_reasoning(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Same request in streaming mode.
+        Purpose: Streaming and non-streaming must behave alike.
+        """
+        sent = []
+        fake_client = _fake_http_client([_kiro_stream_response(REASONED_ANSWER_FRAMES)], sent)
+        
+        with patch("kiro.routes_openai.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={
+                    "model": "claude-sonnet-5",
+                    "stream": True,
+                    "reasoning_effort": "xhigh",
+                    "messages": [{"role": "user", "content": "How many?"}],
+                },
+            )
+        
+        text = response.text
+        print(f"Status: {response.status_code}, body length: {len(text)}")
+        assert response.status_code == 200
+        assert sent[0]["additionalModelRequestFields"]["output_config"] == {"effort": "xhigh"}
+        assert '"reasoning_content": "Counting."' in text
+        assert '"content": "381"' in text
+        assert '"finish_reason": "stop"' in text
+        assert text.rstrip().endswith("data: [DONE]")
+    
+    def test_effort_the_model_lacks_is_lowered_and_resent(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Lets the stand-in reject "xhigh" the way Kiro does for claude-sonnet-4.6.
+        Purpose: "Extra High" on a model without it must work at the nearest lower level.
+        """
+        sent = []
+        rejection = (
+            'Invalid additionalModelRequestFields: does not have a value in the enumeration '
+            '["low", "medium", "high", "max"]'
+        )
+        fake_client = _fake_http_client([
+            _kiro_error_response(400, rejection),
+            _kiro_stream_response(REASONED_ANSWER_FRAMES),
+        ], sent)
+        
+        with patch("kiro.routes_openai.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={
+                    "model": "claude-sonnet-4.6",
+                    "reasoning_effort": "xhigh",
+                    "messages": [{"role": "user", "content": "How many?"}],
+                },
+            )
+        
+        print(f"Sends: {[p['additionalModelRequestFields']['output_config'] for p in sent]}")
+        assert response.status_code == 200
+        assert [p["additionalModelRequestFields"]["output_config"]["effort"] for p in sent] == ["xhigh", "high"]
+    
+    def test_model_without_native_reasoning_is_resent_without_settings(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Lets the stand-in reject the settings the way Kiro does for claude-haiku-4.5.
+        Purpose: A reasoning level chosen for a model that has none must not fail the request.
+        """
+        sent = []
+        fake_client = _fake_http_client([
+            _kiro_error_response(400, "additionalModelRequestFields is not supported for this model"),
+            _kiro_stream_response(create_kiro_content_frame("hello") + create_kiro_context_usage_frame(1.0)),
+        ], sent)
+        
+        with patch("kiro.routes_openai.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={
+                    "model": "claude-haiku-4.5",
+                    "reasoning_effort": "high",
+                    "messages": [{"role": "user", "content": "Hi"}],
+                },
+            )
+        
+        assert response.status_code == 200
+        assert len(sent) == 2
+        assert "additionalModelRequestFields" in sent[0]
+        assert "additionalModelRequestFields" not in sent[1]
+        assert response.json()["choices"][0]["message"]["content"] == "hello"
+    
+    def test_refusal_is_reported_to_the_client(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Lets the stand-in decline the request the way Kiro does.
+        Purpose: The client must get finish_reason "content_filter" and the explanation
+                 instead of an empty message that looks like a normal completion.
+        """
+        frames = create_kiro_metadata_frame(
+            "CONTENT_FILTERED", "REASONING_EXTRACTION", "The selected model cannot continue this conversation."
+        ) + create_kiro_context_usage_frame(0.7)
+        sent = []
+        fake_client = _fake_http_client([_kiro_stream_response(frames)], sent)
+        
+        with patch("kiro.routes_openai.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={"model": "claude-opus-5", "messages": [{"role": "user", "content": "Hi"}]},
+            )
+        
+        choice = response.json()["choices"][0]
+        print(f"Choice: {choice}")
+        assert response.status_code == 200
+        assert choice["finish_reason"] == "content_filter"
+        assert choice["message"]["content"] == ""
+        assert choice["message"]["refusal"] == (
+            "The selected model cannot continue this conversation. "
+            "(Kiro refusal category: REASONING_EXTRACTION)"
+        )
+
+
+class TestChatCompletionsFailureInsideStream:
+    """Tests for a failure that happens after the streaming response has started."""
+    
+    @pytest.fixture
+    def lenient_client(self, clean_app):
+        """
+        A test client that returns what the server sent instead of re-raising its exception.
+        
+        The route reports the failure inside the stream and then re-raises it for the server
+        log. A real client sees only the stream; the default test client would see the
+        exception instead.
+        """
+        with TestClient(clean_app, raise_server_exceptions=False) as client:
+            yield client
+    
+    def test_kiro_failure_frame_is_reported_to_the_client(self, lenient_client, valid_proxy_api_key):
+        """
+        What it does: Lets the stand-in start answering and then report a failure, the way
+                      Kiro does after it has already answered HTTP 200.
+        Purpose: The client must receive an error object with Kiro's message. Before, the
+                 stream simply ended with [DONE], indistinguishable from a finished answer.
+        """
+        from conftest import create_kiro_event_frame
+        
+        frames = (
+            create_kiro_content_frame("Partial ans")
+            + create_kiro_event_frame("throttlingException", {"message": "Too many requests"}, message_type="exception")
+        )
+        sent = []
+        fake_client = _fake_http_client([_kiro_stream_response(frames)], sent)
+        
+        with patch("kiro.routes_openai.KiroHttpClient", return_value=fake_client):
+            response = lenient_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={"model": "claude-opus-5", "stream": True, "messages": [{"role": "user", "content": "Hi"}]},
+            )
+        
+        lines = [line for line in response.text.split("\n") if line.startswith("data: ")]
+        print(f"Lines: {lines}")
+        assert response.status_code == 200
+        assert '"content": "Partial ans"' in lines[0]
+        error = json.loads(lines[-2][len("data: "):])["error"]
+        assert "throttlingException" in error["message"]
+        assert "Too many requests" in error["message"]
+        assert lines[-1] == "data: [DONE]"
+    
+    def test_stream_that_breaks_is_reported_to_the_client(self, lenient_client, valid_proxy_api_key):
+        """
+        What it does: Lets the stand-in's stream raise a network error part-way through.
+        Purpose: A dropped upstream connection must be reported, not passed off as the end
+                 of the answer.
+        """
+        import httpx
+        
+        response_mock = AsyncMock()
+        response_mock.status_code = 200
+        response_mock.aclose = AsyncMock()
+        
+        async def aiter_bytes():
+            yield create_kiro_content_frame("Half an")
+            raise httpx.ReadTimeout("")
+        
+        response_mock.aiter_bytes = aiter_bytes
+        sent = []
+        fake_client = _fake_http_client([response_mock], sent)
+        
+        with patch("kiro.routes_openai.KiroHttpClient", return_value=fake_client):
+            response = lenient_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={"model": "claude-opus-5", "stream": True, "messages": [{"role": "user", "content": "Hi"}]},
+            )
+        
+        lines = [line for line in response.text.split("\n") if line.startswith("data: ")]
+        print(f"Lines: {lines}")
+        assert '"content": "Half an"' in lines[0]
+        assert json.loads(lines[-2][len("data: "):])["error"]["message"] == "ReadTimeout"
+        assert lines[-1] == "data: [DONE]"
+    
+    def test_successful_stream_has_no_error_object(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Streams a normal answer.
+        Purpose: The error object must appear only when something failed.
+        """
+        sent = []
+        fake_client = _fake_http_client([_kiro_stream_response(REASONED_ANSWER_FRAMES)], sent)
+        
+        with patch("kiro.routes_openai.KiroHttpClient", return_value=fake_client):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={"model": "claude-opus-5", "stream": True, "messages": [{"role": "user", "content": "Hi"}]},
+            )
+        
+        assert '"error"' not in response.text

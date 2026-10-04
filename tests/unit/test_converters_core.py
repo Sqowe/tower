@@ -6455,3 +6455,159 @@ class TestBuildKiroPayloadWithThinkingConfig:
         print(f"Checking for <max_thinking_length>7000</max_thinking_length> in content...")
         assert "<max_thinking_length>7000</max_thinking_length>" in content
         assert "<thinking_mode>enabled</thinking_mode>" in content
+
+# ==================================================================================================
+# Native reasoning in build_kiro_payload
+# ==================================================================================================
+
+from kiro.reasoning import ADDITIONAL_FIELDS_KEY, ReasoningRequest, reasoning_capabilities
+
+
+class TestBuildKiroPayloadReasoningPlan:
+    """Tests for how build_kiro_payload() applies the choice between native and fake reasoning."""
+    
+    def _build(self, model_id, reasoning=None, thinking_config=None, system_prompt="Be helpful."):
+        return build_kiro_payload(
+            messages=[UnifiedMessage(role="user", content="Hello")],
+            system_prompt=system_prompt,
+            model_id=model_id,
+            tools=None,
+            conversation_id="conv",
+            profile_arn="arn:aws:test",
+            thinking_config=thinking_config or ThinkingConfig(enabled=True),
+            reasoning=reasoning,
+        ).payload
+    
+    @staticmethod
+    def _content(payload):
+        return payload["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+    
+    def test_reasoning_argument_is_optional(self):
+        """
+        What it does: Builds a payload without passing a reasoning request.
+        Purpose: Callers written before native reasoning existed must keep working.
+        """
+        payload = build_kiro_payload(
+            messages=[UnifiedMessage(role="user", content="Hello")],
+            system_prompt="",
+            model_id="claude-haiku-4.5",
+            tools=None,
+            conversation_id="conv",
+            profile_arn="arn:aws:test",
+            thinking_config=ThinkingConfig(enabled=False),
+        ).payload
+        
+        assert ADDITIONAL_FIELDS_KEY not in payload
+    
+    def test_native_settings_are_a_top_level_field(self):
+        """
+        What it does: Verifies where the settings object is placed.
+        Purpose: Kiro acts on it only at the top level, next to conversationState. The same
+                 fields anywhere else are accepted and ignored.
+        """
+        payload = self._build("claude-opus-5", ReasoningRequest(thinking="adaptive", effort="high"))
+        
+        print(f"Top-level keys: {sorted(payload)}")
+        assert sorted(payload) == [ADDITIONAL_FIELDS_KEY, "conversationState", "profileArn"]
+        user_input = payload["conversationState"]["currentMessage"]["userInputMessage"]
+        assert "thinking" not in user_input
+        assert "output_config" not in user_input
+        assert "outputConfig" not in user_input
+    
+    def test_native_plan_skips_both_fake_reasoning_parts(self):
+        """
+        What it does: Verifies neither the tag block nor the system prompt paragraph is added.
+        Purpose: Fake reasoning has two parts; leaving either one in would defeat the purpose -
+                 the paragraph alone is what gets claude-opus-5 requests declined.
+        """
+        with patch('kiro.converters_core.FAKE_REASONING_ENABLED', True):
+            with patch('kiro.converters_core.get_truncation_recovery_system_addition', return_value=""):
+                payload = self._build("claude-opus-5", ReasoningRequest(thinking="adaptive", effort="high"))
+        
+        content = self._content(payload)
+        print(f"Content: {content!r}")
+        assert content == "Be helpful.\n\nHello"
+    
+    def test_fake_plan_adds_both_parts(self):
+        """
+        What it does: Verifies fake reasoning still adds its tag block and paragraph.
+        Purpose: The fallback for models without native reasoning must stay complete.
+        """
+        with patch('kiro.converters_core.FAKE_REASONING_ENABLED', True):
+            payload = self._build("claude-haiku-4.5", None, ThinkingConfig(enabled=True, budget_tokens=1500))
+        
+        content = self._content(payload)
+        assert content.startswith("<thinking_mode>enabled</thinking_mode>")
+        assert "<max_thinking_length>1500</max_thinking_length>" in content
+        assert "Extended Thinking Mode" in content
+        assert ADDITIONAL_FIELDS_KEY not in payload
+    
+    def test_truncation_notice_is_independent_of_reasoning(self):
+        """
+        What it does: Verifies the truncation recovery paragraph is still added under native reasoning.
+        Purpose: It is a separate feature and Kiro does not object to it.
+        """
+        with patch('kiro.converters_core.get_truncation_recovery_system_addition', return_value="\n\nTRUNCATION NOTE"):
+            payload = self._build("claude-opus-5", ReasoningRequest(thinking="adaptive"))
+        
+        assert "TRUNCATION NOTE" in self._content(payload)
+    
+    def test_fake_reasoning_switch_off_wins_over_plan(self):
+        """
+        What it does: Verifies FAKE_REASONING=false keeps fake reasoning off even where the plan allows it.
+        Purpose: The plan can only narrow fake reasoning, never enable it against the setting.
+        """
+        with patch('kiro.converters_core.FAKE_REASONING_ENABLED', False):
+            with patch('kiro.converters_core.get_truncation_recovery_system_addition', return_value=""):
+                payload = self._build("claude-haiku-4.5", None, ThinkingConfig(enabled=True))
+        
+        assert self._content(payload) == "Be helpful.\n\nHello"
+    
+    def test_client_opt_out_of_fake_reasoning_still_respected(self):
+        """
+        What it does: Verifies a client that disabled thinking gets no tag block on a fake reasoning model.
+        Purpose: The client's own choice keeps its priority.
+        """
+        with patch('kiro.converters_core.FAKE_REASONING_ENABLED', True):
+            payload = self._build("claude-haiku-4.5", None, ThinkingConfig(enabled=False))
+        
+        assert not self._content(payload).startswith("<thinking_mode>")
+    
+    def test_learned_unsupported_model_gets_no_settings(self):
+        """
+        What it does: Builds for a model Kiro rejected the settings for.
+        Purpose: Once learned, the settings must not be sent again.
+        """
+        reasoning_capabilities.mark_unsupported("claude-haiku-4.5")
+        
+        payload = self._build("claude-haiku-4.5", ReasoningRequest(thinking="adaptive", effort="high"))
+        
+        assert ADDITIONAL_FIELDS_KEY not in payload
+    
+    def test_settings_survive_payload_trimming(self):
+        """
+        What it does: Builds a payload large enough to be trimmed and checks the settings remain.
+        Purpose: Trimming history must not take the reasoning settings with it.
+        """
+        messages = []
+        for index in range(40):
+            messages.append(UnifiedMessage(role="user", content=f"question {index} " + "x" * 2000))
+            messages.append(UnifiedMessage(role="assistant", content=f"answer {index} " + "y" * 2000))
+        messages.append(UnifiedMessage(role="user", content="final"))
+        
+        with patch('kiro.converters_core.AUTO_TRIM_PAYLOAD', True):
+            with patch('kiro.converters_core.KIRO_MAX_PAYLOAD_BYTES', 30000):
+                payload = build_kiro_payload(
+                    messages=messages,
+                    system_prompt="",
+                    model_id="claude-opus-5",
+                    tools=None,
+                    conversation_id="conv",
+                    profile_arn="arn:aws:test",
+                    thinking_config=ThinkingConfig(enabled=True),
+                    reasoning=ReasoningRequest(thinking="adaptive", effort="max"),
+                ).payload
+        
+        print(f"History entries after trimming: {len(payload['conversationState'].get('history', []))}")
+        assert payload[ADDITIONAL_FIELDS_KEY]["output_config"] == {"effort": "max"}
+        assert len(payload["conversationState"].get("history", [])) < 80

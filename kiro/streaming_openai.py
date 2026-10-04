@@ -51,6 +51,7 @@ from kiro.streaming_core import (
     FirstTokenTimeoutError,
     KiroEvent,
     calculate_tokens_from_context_usage,
+    format_refusal_message,
     stream_with_first_token_retry as stream_with_first_token_retry_core,
 )
 
@@ -66,7 +67,40 @@ except ImportError:
 
 
 # Re-export FirstTokenTimeoutError for backward compatibility
-__all__ = ['FirstTokenTimeoutError', 'stream_kiro_to_openai', 'stream_with_first_token_retry', 'collect_stream_response']
+__all__ = [
+    'FirstTokenTimeoutError',
+    'stream_kiro_to_openai',
+    'stream_with_first_token_retry',
+    'collect_stream_response',
+    'format_stream_error_chunk',
+]
+
+
+def format_stream_error_chunk(error: Exception) -> str:
+    """
+    Formats a failure that happened while streaming as an OpenAI SSE error object.
+    
+    Once a streaming response has started, its HTTP status can no longer change, so a
+    failure has to be reported inside the stream. OpenAI clients expect it as a data line
+    carrying an `error` object and raise it to the user. Without it the answer would just
+    stop, and the client could not tell a failure from a short answer.
+    
+    Args:
+        error: The failure (an HTTPException carries its message in `detail`)
+    
+    Returns:
+        SSE string: 'data: {"error": {"message": ..., "type": ..., "code": ...}}\n\n'
+    """
+    message = getattr(error, "detail", None) or str(error) or type(error).__name__
+    status_code = getattr(error, "status_code", None)
+    payload = {
+        "error": {
+            "message": str(message),
+            "type": "kiro_api_error",
+            "code": status_code if isinstance(status_code, int) else 500,
+        }
+    }
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 async def stream_kiro_to_openai_internal(
@@ -126,6 +160,10 @@ async def stream_kiro_to_openai_internal(
     streaming_error_occurred = False
     tool_calls_from_stream = []
     
+    # Why Kiro stopped, when it says so; `refusal` is set when it declined the request
+    upstream_stop_reason: Optional[str] = None
+    refusal: Optional[dict] = None
+    
     try:
         # Use streaming_core.parse_kiro_stream for unified event parsing
         # This handles AWS SSE parsing, first token timeout, and thinking parser
@@ -159,8 +197,9 @@ async def stream_kiro_to_openai_internal(
                 # Accumulate thinking content
                 full_thinking_content += event.thinking_content
                 
-                # Send as reasoning_content or content based on mode
-                if FAKE_REASONING_HANDLING == "as_reasoning_content":
+                # The model's own reasoning always goes to reasoning_content. Reasoning
+                # extracted from tags by fake reasoning follows FAKE_REASONING_HANDLING.
+                if event.thinking_is_native or FAKE_REASONING_HANDLING == "as_reasoning_content":
                     delta = {"reasoning_content": event.thinking_content}
                 else:
                     delta = {"content": event.thinking_content}
@@ -267,6 +306,10 @@ async def stream_kiro_to_openai_internal(
             
             elif event.type == "context_usage" and event.context_usage_percentage is not None:
                 context_usage_percentage = event.context_usage_percentage
+            
+            elif event.type == "stop":
+                upstream_stop_reason = event.stop_reason
+                refusal = event.refusal
         
         # Track completion signals for truncation detection
         received_usage = metering_data is not None
@@ -293,13 +336,44 @@ async def stream_kiro_to_openai_internal(
                 f"{'Model will be notified automatically about truncation.' if TRUNCATION_RECOVERY else 'Set TRUNCATION_RECOVERY=true in .env to auto-notify model about truncation.'}"
             )
         
-        # Determine finish_reason (truncation has highest priority)
-        if content_was_truncated:
+        # Kiro declined the request: say so explicitly. Without this the client would get
+        # an empty answer that looks like a normal completion.
+        if refusal is not None:
+            refusal_message = format_refusal_message(refusal)
+            logger.warning(
+                f"Kiro declined the request to '{model}': category={refusal.get('category') or 'unknown'}, "
+                f"explanation={refusal.get('explanation') or '(none)'}"
+            )
+            refusal_delta = {"refusal": refusal_message}
+            if first_chunk:
+                refusal_delta["role"] = "assistant"
+                first_chunk = False
+            refusal_chunk = {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created_time,
+                "model": model,
+                "choices": [{"index": 0, "delta": refusal_delta, "finish_reason": None}]
+            }
+            refusal_chunk_text = f"data: {json.dumps(refusal_chunk, ensure_ascii=False)}\n\n"
+            
+            if debug_logger:
+                debug_logger.log_modified_chunk(refusal_chunk_text.encode('utf-8'))
+            
+            yield refusal_chunk_text
+        
+        # Determine finish_reason (a refusal first, then truncation)
+        if refusal is not None:
+            finish_reason = "content_filter"
+        elif content_was_truncated:
             finish_reason = "length"
         elif all_tool_calls:
             finish_reason = "tool_calls"
         else:
             finish_reason = "stop"
+        
+        if upstream_stop_reason:
+            logger.debug(f"Kiro stop reason: {upstream_stop_reason} -> finish_reason={finish_reason}")
         
         # Count completion_tokens (output) using tiktoken
         completion_tokens = count_tokens(full_content + full_thinking_content)
@@ -602,6 +676,7 @@ async def collect_stream_response(
     """
     full_content = ""
     full_reasoning_content = ""
+    full_refusal = ""
     final_usage = None
     tool_calls = []
     finish_reason = "stop"  # Default fallback
@@ -632,6 +707,8 @@ async def collect_stream_response(
                 full_content += delta["content"]
             if "reasoning_content" in delta:
                 full_reasoning_content += delta["reasoning_content"]
+            if "refusal" in delta:
+                full_refusal += delta["refusal"]
             if "tool_calls" in delta:
                 tool_calls.extend(delta["tool_calls"])
             
@@ -651,6 +728,8 @@ async def collect_stream_response(
     message = {"role": "assistant", "content": full_content}
     if full_reasoning_content:
         message["reasoning_content"] = full_reasoning_content
+    if full_refusal:
+        message["refusal"] = full_refusal
     if tool_calls:
         # For non-streaming response remove index field from tool_calls,
         # as it's only required for streaming chunks

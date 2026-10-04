@@ -1861,8 +1861,13 @@ class TestAnthropicToKiroIntegration:
     def test_extracts_and_passes_thinking_config(self):
         """
         What it does: Verifies anthropic_to_kiro extracts thinking_config and passes to core
-        Purpose: Ensure end-to-end thinking configuration flow works
+        Purpose: Ensure end-to-end thinking configuration flow works for a model that
+                 has no native reasoning (fake reasoning is the fallback for such models)
         """
+        print("Marking the model as not accepting native reasoning settings...")
+        from kiro.reasoning import reasoning_capabilities
+        reasoning_capabilities.mark_unsupported("claude-sonnet-4.5")
+        
         print("Creating request with thinking budget...")
         request = AnthropicMessagesRequest(
             model="claude-sonnet-4.5",
@@ -1884,3 +1889,663 @@ class TestAnthropicToKiroIntegration:
         print(f"Checking for <max_thinking_length>6000</max_thinking_length>...")
         assert "<max_thinking_length>6000</max_thinking_length>" in content
         assert "<thinking_mode>enabled</thinking_mode>" in content
+
+
+# ==================================================================================================
+# System-role messages inside the conversation, tool changes, native reasoning
+# ==================================================================================================
+
+from kiro.converters_anthropic import (
+    ConversationDirectives,
+    format_system_reminder,
+    resolve_active_tools,
+    resolve_system_messages,
+)
+from kiro.reasoning import ADDITIONAL_FIELDS_KEY, reasoning_capabilities
+
+
+def _effort_message(level):
+    """An effort-only system message, as the pi SDK sends it."""
+    return AnthropicMessage(role="system", content=[], output_config={"effort": level})
+
+
+def _tool(name, deferred=None, tool_type=None):
+    """A minimal tool declaration."""
+    kwargs = {"name": name, "description": f"{name} tool", "input_schema": {"type": "object", "properties": {}}}
+    if deferred is not None:
+        kwargs["defer_loading"] = deferred
+    if tool_type is not None:
+        kwargs["type"] = tool_type
+    return AnthropicTool(**kwargs)
+
+
+def _current_content(payload):
+    return payload["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+
+
+def _kiro_tool_names(payload):
+    context = payload["conversationState"]["currentMessage"]["userInputMessage"].get("userInputMessageContext", {})
+    return [tool["toolSpecification"]["name"] for tool in context.get("tools", [])]
+
+
+class TestFormatSystemReminder:
+    """Tests for format_system_reminder()."""
+    
+    def test_wraps_text(self):
+        """
+        What it does: Verifies the instruction is wrapped in system-reminder tags.
+        Purpose: The wrapper tells the model the text is the operator's, not the user's.
+        """
+        assert format_system_reminder("Be terse.") == "<system-reminder>\nBe terse.\n</system-reminder>"
+    
+    def test_text_is_not_altered(self):
+        """
+        What it does: Verifies the instruction text itself is passed through unchanged.
+        Purpose: The gateway must not edit instructions, only carry them.
+        """
+        text = 'Updated system prompt section "mode":\n\n  keep  <b>this</b> & "that"  '
+        assert text in format_system_reminder(text)
+
+
+class TestResolveSystemMessages:
+    """Tests for resolve_system_messages()."""
+    
+    def test_conversation_without_system_messages_is_unchanged(self):
+        """
+        What it does: Verifies an ordinary conversation passes through untouched.
+        Purpose: Requests that do not use the feature must not be affected by it.
+        """
+        messages = [
+            AnthropicMessage(role="user", content="Hi"),
+            AnthropicMessage(role="assistant", content="Hello"),
+        ]
+        
+        directives = resolve_system_messages(messages)
+        
+        assert directives.messages == messages
+        assert directives.efforts == []
+        assert directives.tool_changes == []
+        assert directives.leading_system_text == ""
+    
+    def test_effort_only_message_is_removed_and_collected(self):
+        """
+        What it does: Verifies the pi SDK's effort-only message leaves the conversation.
+        Purpose: It is a request setting. Left in, it would become an empty turn.
+        """
+        messages = [AnthropicMessage(role="user", content="Hi"), _effort_message("max")]
+        
+        directives = resolve_system_messages(messages)
+        
+        print(f"Directives: {directives}")
+        assert [m.role for m in directives.messages] == ["user"]
+        assert directives.efforts == ["max"]
+    
+    def test_efforts_are_collected_in_order(self):
+        """
+        What it does: Verifies every effort message is collected, in conversation order.
+        Purpose: The last one is the effort of the answer being generated.
+        """
+        messages = [
+            AnthropicMessage(role="user", content="1"),
+            _effort_message("low"),
+            AnthropicMessage(role="assistant", content="a"),
+            AnthropicMessage(role="user", content="2"),
+            _effort_message("xhigh"),
+        ]
+        
+        directives = resolve_system_messages(messages)
+        
+        assert directives.efforts == ["low", "xhigh"]
+        assert [m.role for m in directives.messages] == ["user", "assistant", "user"]
+    
+    def test_instruction_text_stays_in_place_as_user_turn(self):
+        """
+        What it does: Verifies an instruction issued mid-conversation stays where it was issued.
+        Purpose: An update made at turn 2 must not travel to the top of the conversation.
+        """
+        messages = [
+            AnthropicMessage(role="user", content="First"),
+            AnthropicMessage(role="assistant", content="Reply"),
+            AnthropicMessage(role="user", content="Second"),
+            AnthropicMessage(role="system", content="Terse mode enabled."),
+        ]
+        
+        directives = resolve_system_messages(messages)
+        
+        print(f"Messages: {[(m.role, m.content) for m in directives.messages]}")
+        assert [m.role for m in directives.messages] == ["user", "assistant", "user", "user"]
+        assert directives.messages[3].content == "<system-reminder>\nTerse mode enabled.\n</system-reminder>"
+        assert directives.leading_system_text == ""
+    
+    def test_leading_system_text_belongs_to_the_system_prompt(self):
+        """
+        What it does: Verifies system messages before the first turn go to the system prompt.
+        Purpose: There is no turn to attach them to; they are the opening instructions.
+        """
+        messages = [
+            AnthropicMessage(role="system", content="Rule one."),
+            AnthropicMessage(role="system", content=[{"type": "text", "text": "Rule two."}]),
+            AnthropicMessage(role="user", content="Hi"),
+        ]
+        
+        directives = resolve_system_messages(messages)
+        
+        assert directives.leading_system_text == "Rule one.\n\nRule two."
+        assert [m.role for m in directives.messages] == ["user"]
+    
+    def test_tool_changes_are_collected_in_order(self):
+        """
+        What it does: Verifies tool_addition / tool_removal blocks are collected with their order.
+        Purpose: A tool removed and later added again must end up available.
+        """
+        messages = [
+            AnthropicMessage(role="user", content="Hi"),
+            AnthropicMessage(role="system", content=[
+                {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "a"}},
+                {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "b"}},
+            ]),
+            AnthropicMessage(role="assistant", content="ok"),
+            AnthropicMessage(role="user", content="more"),
+            AnthropicMessage(role="system", content=[
+                {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "a"}},
+            ]),
+        ]
+        
+        directives = resolve_system_messages(messages)
+        
+        assert directives.tool_changes == [("tool_removal", "a"), ("tool_addition", "b"), ("tool_addition", "a")]
+        assert [m.role for m in directives.messages] == ["user", "assistant", "user"]
+    
+    def test_message_carrying_text_effort_and_tool_change(self):
+        """
+        What it does: Verifies one system message can carry all three things at once.
+        Purpose: Nothing in a combined message may be lost.
+        """
+        messages = [
+            AnthropicMessage(role="user", content="Hi"),
+            AnthropicMessage(
+                role="system",
+                content=[
+                    {"type": "text", "text": "Mode changed."},
+                    {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "x"}},
+                ],
+                output_config={"effort": "low"},
+            ),
+        ]
+        
+        directives = resolve_system_messages(messages)
+        
+        assert directives.efforts == ["low"]
+        assert directives.tool_changes == [("tool_addition", "x")]
+        assert directives.messages[-1].content == "<system-reminder>\nMode changed.\n</system-reminder>"
+    
+    @pytest.mark.parametrize("content", ["", "   \n\t ", [], [{"type": "text", "text": "  "}]])
+    def test_system_message_without_text_adds_no_turn(self, content):
+        """
+        What it does: Verifies an empty or whitespace-only system message adds nothing.
+        Purpose: An empty reminder would be a meaningless turn in the conversation.
+        """
+        messages = [AnthropicMessage(role="user", content="Hi"), AnthropicMessage(role="system", content=content)]
+        
+        directives = resolve_system_messages(messages)
+        
+        assert [m.role for m in directives.messages] == ["user"]
+    
+    @pytest.mark.parametrize("output_config", [None, {}, {"effort": None}, {"format": {"type": "text"}}])
+    def test_output_config_without_effort_collects_nothing(self, output_config):
+        """
+        What it does: Verifies a system message with no usable effort collects no effort.
+        Purpose: Guard against None and unrelated output settings.
+        """
+        messages = [
+            AnthropicMessage(role="user", content="Hi"),
+            AnthropicMessage(role="system", content=[], output_config=output_config),
+        ]
+        
+        assert resolve_system_messages(messages).efforts == []
+    
+    def test_tool_change_without_a_name_is_ignored(self):
+        """
+        What it does: Verifies a tool change whose reference has no name is skipped.
+        Purpose: A change that names no tool cannot be applied and must not crash.
+        """
+        messages = [
+            AnthropicMessage(role="user", content="Hi"),
+            AnthropicMessage(role="system", content=[
+                {"type": "tool_addition", "tool": {"type": "tool_reference"}},
+                {"type": "tool_removal", "tool": {"name": ""}},
+            ]),
+        ]
+        
+        assert resolve_system_messages(messages).tool_changes == []
+    
+    def test_input_list_is_not_modified(self):
+        """
+        What it does: Verifies the request's message list is left as it was.
+        Purpose: The routes use the original messages for token counting afterwards.
+        """
+        messages = [AnthropicMessage(role="user", content="Hi"), _effort_message("high")]
+        
+        resolve_system_messages(messages)
+        
+        assert [m.role for m in messages] == ["user", "system"]
+    
+    def test_only_system_messages_leaves_empty_conversation(self):
+        """
+        What it does: Verifies a request made only of effort messages yields no conversation.
+        Purpose: The payload builder then reports "No messages to send" as for any empty request.
+        """
+        directives = resolve_system_messages([_effort_message("high")])
+        
+        assert directives.messages == []
+        assert directives.efforts == ["high"]
+
+
+class TestResolveActiveTools:
+    """Tests for resolve_active_tools()."""
+    
+    @pytest.mark.parametrize("tools", [None, []])
+    def test_no_tools(self, tools):
+        """
+        What it does: Verifies an absent or empty tool list is returned as it is.
+        Purpose: None (omitted) and [] (explicitly none) mean different things downstream.
+        """
+        assert resolve_active_tools(tools, []) is tools
+    
+    def test_plain_tools_without_changes_all_stay(self):
+        """
+        What it does: Verifies ordinary tools are all kept.
+        Purpose: Requests that do not use tool changes must not be affected.
+        """
+        tools = [_tool("a"), _tool("b")]
+        assert resolve_active_tools(tools, []) == tools
+    
+    def test_removed_tool_is_left_out(self):
+        """
+        What it does: Verifies a tool withdrawn by tool_removal is not sent.
+        Purpose: The model must not call a tool the client no longer has.
+        """
+        active = resolve_active_tools([_tool("a"), _tool("b")], [("tool_removal", "a")])
+        assert [t.name for t in active] == ["b"]
+    
+    def test_deferred_tool_is_hidden_until_added(self):
+        """
+        What it does: Verifies a deferred tool appears only once a tool_addition names it.
+        Purpose: This is how the pi SDK introduces tools mid-session.
+        """
+        tools = [_tool("base"), _tool("late", deferred=True)]
+        
+        assert [t.name for t in resolve_active_tools(tools, [])] == ["base"]
+        assert [t.name for t in resolve_active_tools(tools, [("tool_addition", "late")])] == ["base", "late"]
+    
+    def test_pi_placeholder_is_never_sent(self):
+        """
+        What it does: Verifies the pi SDK's deferred placeholder tool is not sent to Kiro.
+        Purpose: It is never added, so the model must never see it.
+        """
+        tools = [_tool("read_file"), _tool("__pi_deferred_placeholder__", deferred=True)]
+        
+        assert [t.name for t in resolve_active_tools(tools, [])] == ["read_file"]
+    
+    def test_last_change_wins(self):
+        """
+        What it does: Verifies the final state follows the last change for each tool.
+        Purpose: Removed-then-added is available; added-then-removed is not.
+        """
+        tools = [_tool("a"), _tool("b", deferred=True)]
+        changes = [
+            ("tool_removal", "a"), ("tool_addition", "a"),
+            ("tool_addition", "b"), ("tool_removal", "b"),
+        ]
+        
+        assert [t.name for t in resolve_active_tools(tools, changes)] == ["a"]
+    
+    def test_declared_order_is_kept(self):
+        """
+        What it does: Verifies tools keep their declared order whatever the order of changes.
+        Purpose: A stable tool order keeps the request prefix stable across turns.
+        """
+        tools = [_tool("c", deferred=True), _tool("a"), _tool("b", deferred=True)]
+        changes = [("tool_addition", "b"), ("tool_addition", "c")]
+        
+        assert [t.name for t in resolve_active_tools(tools, changes)] == ["c", "a", "b"]
+    
+    def test_change_for_undeclared_tool_is_harmless(self):
+        """
+        What it does: Verifies a change naming a tool that is not declared is ignored.
+        Purpose: The gateway cannot add a tool it has no definition for.
+        """
+        tools = [_tool("a")]
+        assert resolve_active_tools(tools, [("tool_addition", "ghost"), ("tool_removal", "ghost")]) == tools
+    
+    @pytest.mark.parametrize("search_tool", [
+        {"name": "ToolSearch"},
+        {"name": "tool_search_tool_regex", "tool_type": "tool_search_tool_regex_20251119"},
+        {"name": "tool-search"},
+    ])
+    def test_deferred_tools_stay_when_a_tool_search_tool_exists(self, search_tool):
+        """
+        What it does: Verifies deferred tools are kept when the request has a tool search tool.
+        Purpose: Such a tool could load any deferred tool; the gateway cannot run a search,
+                 so hiding them would take tools away from Claude Code.
+        """
+        search = _tool(search_tool["name"], tool_type=search_tool.get("tool_type"))
+        tools = [search, _tool("late", deferred=True)]
+        
+        assert [t.name for t in resolve_active_tools(tools, [])] == [search.name, "late"]
+    
+    def test_removal_applies_even_with_a_tool_search_tool(self):
+        """
+        What it does: Verifies an explicit removal is honoured when a tool search tool exists.
+        Purpose: An explicit withdrawal always wins.
+        """
+        tools = [_tool("ToolSearch"), _tool("late", deferred=True)]
+        
+        assert [t.name for t in resolve_active_tools(tools, [("tool_removal", "late")])] == ["ToolSearch"]
+    
+    def test_all_tools_removed_returns_empty_list(self):
+        """
+        What it does: Verifies removing every tool yields an empty list, not None.
+        Purpose: The caller distinguishes "no tools left" from "tools omitted".
+        """
+        assert resolve_active_tools([_tool("a")], [("tool_removal", "a")]) == []
+    
+    def test_input_list_is_not_modified(self):
+        """
+        What it does: Verifies the request's tool list is left as it was.
+        Purpose: The routes use the original tools for token counting afterwards.
+        """
+        tools = [_tool("a"), _tool("b", deferred=True)]
+        resolve_active_tools(tools, [("tool_removal", "a")])
+        assert [t.name for t in tools] == ["a", "b"]
+
+
+class TestAnthropicToKiroNativeReasoning:
+    """Tests for anthropic_to_kiro() with reasoning settings and system-role messages."""
+    
+    def _request(self, model="claude-opus-5", **kwargs):
+        kwargs.setdefault("messages", [AnthropicMessage(role="user", content="Hello")])
+        return AnthropicMessagesRequest(model=model, max_tokens=1024, **kwargs)
+    
+    def test_pi_effort_message_becomes_kiro_effort(self):
+        """
+        What it does: Converts the pi SDK's claude-opus-5 request.
+        Purpose: The level in the effort-only message - not the fixed top-level "high" -
+                 must reach Kiro, and the message must not appear in the conversation.
+        """
+        request = self._request(
+            thinking={"type": "adaptive", "display": "summarized",
+                      "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+            output_config={"effort": "high"},
+            messages=[AnthropicMessage(role="user", content="Hello"), _effort_message("low")],
+        )
+        
+        payload = anthropic_to_kiro(request, "conv", "arn:aws:test")
+        
+        print(f"Settings: {payload[ADDITIONAL_FIELDS_KEY]}")
+        assert payload[ADDITIONAL_FIELDS_KEY] == {
+            "thinking": {"type": "adaptive", "display": "summarized"},
+            "output_config": {"effort": "low"},
+        }
+        assert _current_content(payload).endswith("Hello")
+        assert "history" not in payload["conversationState"]
+    
+    def test_block_binding_and_budget_never_reach_kiro(self):
+        """
+        What it does: Verifies only keys Kiro defines are sent inside `thinking`.
+        Purpose: Any other key makes Kiro answer a bare "Improperly formed request".
+        """
+        request = self._request(thinking={
+            "type": "enabled", "budget_tokens": 16000, "display": "omitted",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        })
+        
+        payload = anthropic_to_kiro(request, "conv", "arn:aws:test")
+        
+        assert payload[ADDITIONAL_FIELDS_KEY] == {"thinking": {"type": "adaptive", "display": "omitted"}}
+    
+    def test_thinking_disabled(self):
+        """
+        What it does: Verifies thinking "disabled" is passed on.
+        Purpose: claude-opus-5 thinks by default; "Off" in the client must switch it off.
+        """
+        payload = anthropic_to_kiro(self._request(thinking={"type": "disabled"}), "conv", "arn:aws:test")
+        assert payload[ADDITIONAL_FIELDS_KEY] == {"thinking": {"type": "disabled"}}
+    
+    def test_no_setting_sends_nothing(self):
+        """
+        What it does: Verifies no settings object is sent when the client set nothing.
+        Purpose: The model then behaves as Kiro configures it by default.
+        """
+        payload = anthropic_to_kiro(self._request(), "conv", "arn:aws:test")
+        assert ADDITIONAL_FIELDS_KEY not in payload
+    
+    def test_native_model_never_gets_fake_reasoning_text(self):
+        """
+        What it does: Converts requests for claude-opus-5 with fake reasoning switched on.
+        Purpose: The "Extended Thinking Mode" paragraph gets claude-opus-5 requests declined
+                 by Kiro (REASONING_EXTRACTION). It must not be added - with or without a
+                 client setting.
+        """
+        with patch("kiro.converters_core.FAKE_REASONING_ENABLED", True):
+            with_setting = anthropic_to_kiro(
+                self._request(thinking={"type": "adaptive"}, output_config={"effort": "high"}), "c", "arn"
+            )
+            without_setting = anthropic_to_kiro(self._request(), "c", "arn")
+        
+        for payload in (with_setting, without_setting):
+            content = _current_content(payload)
+            print(f"Content: {content!r}")
+            assert "Extended Thinking Mode" not in content
+            assert "<thinking_mode>" not in content
+            assert "max_thinking_length" not in content
+    
+    def test_model_without_native_reasoning_keeps_fake_reasoning(self):
+        """
+        What it does: Converts a request for a model Kiro rejected the settings for.
+        Purpose: Fake reasoning is the only reasoning such a model can have; it must keep working.
+        """
+        reasoning_capabilities.mark_unsupported("claude-haiku-4.5")
+        request = self._request(model="claude-haiku-4.5", thinking={"type": "enabled", "budget_tokens": 3000})
+        
+        with patch("kiro.converters_core.FAKE_REASONING_ENABLED", True):
+            payload = anthropic_to_kiro(request, "conv", "arn:aws:test")
+        
+        content = _current_content(payload)
+        assert ADDITIONAL_FIELDS_KEY not in payload
+        assert "<max_thinking_length>3000</max_thinking_length>" in content
+        assert "Extended Thinking Mode" in content
+    
+    def test_native_reasoning_disabled_restores_old_behaviour(self, monkeypatch):
+        """
+        What it does: Converts with NATIVE_REASONING switched off.
+        Purpose: The switch must restore the previous behaviour exactly.
+        """
+        monkeypatch.setattr("kiro.reasoning.NATIVE_REASONING_ENABLED", False)
+        request = self._request(thinking={"type": "enabled", "budget_tokens": 2000})
+        
+        with patch("kiro.converters_core.FAKE_REASONING_ENABLED", True):
+            payload = anthropic_to_kiro(request, "conv", "arn:aws:test")
+        
+        assert ADDITIONAL_FIELDS_KEY not in payload
+        assert "<max_thinking_length>2000</max_thinking_length>" in _current_content(payload)
+    
+    def test_system_text_lands_in_the_turn_it_followed(self):
+        """
+        What it does: Converts a conversation with an instruction issued after the last user message.
+        Purpose: The instruction must be delivered with that turn, after the user's own text.
+        """
+        request = self._request(
+            system="Base rules.",
+            messages=[
+                AnthropicMessage(role="user", content="First"),
+                AnthropicMessage(role="assistant", content="Reply"),
+                AnthropicMessage(role="user", content="Second"),
+                AnthropicMessage(role="system", content="Answer in one line."),
+                _effort_message("medium"),
+            ],
+        )
+        
+        payload = anthropic_to_kiro(request, "conv", "arn:aws:test")
+        
+        current = _current_content(payload)
+        history = payload["conversationState"]["history"]
+        print(f"Current: {current!r}")
+        assert current == "Second\n<system-reminder>\nAnswer in one line.\n</system-reminder>"
+        assert [list(entry)[0] for entry in history] == ["userInputMessage", "assistantResponseMessage"]
+        assert history[0]["userInputMessage"]["content"].startswith("Base rules.")
+        assert "Answer in one line." not in history[0]["userInputMessage"]["content"]
+        assert payload[ADDITIONAL_FIELDS_KEY]["output_config"] == {"effort": "medium"}
+    
+    def test_system_text_in_the_middle_keeps_its_position_in_history(self):
+        """
+        What it does: Converts a conversation with an instruction issued several turns ago.
+        Purpose: It must stay with the turn it followed, not move to the latest turn or to the top.
+        """
+        request = self._request(messages=[
+            AnthropicMessage(role="user", content="One"),
+            AnthropicMessage(role="system", content="From now on, be terse."),
+            AnthropicMessage(role="assistant", content="Ok."),
+            AnthropicMessage(role="user", content="Two"),
+        ])
+        
+        payload = anthropic_to_kiro(request, "conv", "arn:aws:test")
+        
+        history = payload["conversationState"]["history"]
+        first_user = history[0]["userInputMessage"]["content"]
+        print(f"First user turn: {first_user!r}")
+        assert first_user.endswith("One\n<system-reminder>\nFrom now on, be terse.\n</system-reminder>")
+        assert _current_content(payload).endswith("Two")
+        assert "be terse" not in _current_content(payload)
+    
+    def test_roles_alternate_after_system_messages_are_resolved(self):
+        """
+        What it does: Verifies the Kiro history alternates user/assistant with system messages around.
+        Purpose: Kiro rejects two turns of the same role in a row.
+        """
+        request = self._request(messages=[
+            AnthropicMessage(role="user", content="One"),
+            _effort_message("low"),
+            AnthropicMessage(role="system", content="Note A."),
+            AnthropicMessage(role="assistant", content="Reply 1"),
+            AnthropicMessage(role="user", content="Two"),
+            AnthropicMessage(role="system", content="Note B."),
+            _effort_message("high"),
+            AnthropicMessage(role="assistant", content="Reply 2"),
+            AnthropicMessage(role="user", content="Three"),
+            _effort_message("max"),
+        ])
+        
+        payload = anthropic_to_kiro(request, "conv", "arn:aws:test")
+        
+        kinds = [list(entry)[0] for entry in payload["conversationState"]["history"]]
+        print(f"History: {kinds}")
+        assert kinds == ["userInputMessage", "assistantResponseMessage",
+                         "userInputMessage", "assistantResponseMessage"]
+        assert payload[ADDITIONAL_FIELDS_KEY]["output_config"] == {"effort": "max"}
+    
+    def test_leading_system_message_joins_the_system_prompt(self):
+        """
+        What it does: Converts a request whose first message is a system message.
+        Purpose: It has no turn to follow, so it extends the system prompt.
+        """
+        request = self._request(
+            system="Base rules.",
+            messages=[
+                AnthropicMessage(role="system", content="Extra rule."),
+                AnthropicMessage(role="user", content="Hello"),
+            ],
+        )
+        
+        payload = anthropic_to_kiro(request, "conv", "arn:aws:test")
+        
+        content = _current_content(payload)
+        assert content.index("Base rules.") < content.index("Extra rule.") < content.index("Hello")
+        assert "<system-reminder>" not in content
+    
+    def test_system_message_between_tool_call_and_tool_result(self):
+        """
+        What it does: Converts a conversation with an instruction next to tool results.
+        Purpose: The tool results must still reach Kiro attached to their turn.
+        """
+        request = self._request(
+            tools=[_tool("read_file")],
+            messages=[
+                AnthropicMessage(role="user", content="Read it"),
+                AnthropicMessage(role="assistant", content=[
+                    {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a"}},
+                ]),
+                AnthropicMessage(role="user", content=[
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "file body"},
+                ]),
+                AnthropicMessage(role="system", content="Summarise briefly."),
+                _effort_message("low"),
+            ],
+        )
+        
+        payload = anthropic_to_kiro(request, "conv", "arn:aws:test")
+        
+        current = payload["conversationState"]["currentMessage"]["userInputMessage"]
+        print(f"Current: {current}")
+        assert "<system-reminder>\nSummarise briefly.\n</system-reminder>" in current["content"]
+        assert current["userInputMessageContext"]["toolResults"][0]["toolUseId"] == "toolu_1"
+    
+    def test_tools_follow_mid_conversation_changes(self):
+        """
+        What it does: Converts a request with deferred tools and tool change blocks.
+        Purpose: Kiro must be given the tools available now - not every tool ever declared.
+        """
+        request = self._request(
+            tools=[
+                _tool("read_file"),
+                _tool("__pi_deferred_placeholder__", deferred=True),
+                _tool("web_fetch", deferred=True),
+                _tool("old_tool"),
+            ],
+            messages=[
+                AnthropicMessage(role="user", content="Hello"),
+                AnthropicMessage(role="system", content=[
+                    {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "web_fetch"}},
+                    {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "old_tool"}},
+                ]),
+            ],
+        )
+        
+        payload = anthropic_to_kiro(request, "conv", "arn:aws:test")
+        
+        print(f"Tools: {_kiro_tool_names(payload)}")
+        assert _kiro_tool_names(payload) == ["read_file", "web_fetch"]
+    
+    def test_only_effort_messages_is_an_empty_request(self):
+        """
+        What it does: Converts a request that has no conversation at all.
+        Purpose: It must be reported as an empty request, not sent to Kiro as a blank turn.
+        """
+        request = self._request(messages=[_effort_message("high")])
+        
+        with pytest.raises(ValueError, match="No messages to send"):
+            anthropic_to_kiro(request, "conv", "arn:aws:test")
+    
+    def test_replayed_thinking_blocks_are_not_sent_back(self):
+        """
+        What it does: Converts history that contains the thinking blocks the gateway returned.
+        Purpose: Kiro's history has no place for reasoning; replayed blocks, their signatures
+                 and redacted blocks must not leak into the assistant's text.
+        """
+        request = self._request(messages=[
+            AnthropicMessage(role="user", content="Count"),
+            AnthropicMessage(role="assistant", content=[
+                {"type": "thinking", "thinking": "SECRET_REASONING", "signature": "KIRO_SIG=="},
+                {"type": "redacted_thinking", "data": "OPAQUE=="},
+                {"type": "text", "text": "381"},
+            ]),
+            AnthropicMessage(role="user", content="Thanks"),
+        ])
+        
+        payload = anthropic_to_kiro(request, "conv", "arn:aws:test")
+        
+        serialized = str(payload)
+        assert payload["conversationState"]["history"][1]["assistantResponseMessage"]["content"] == "381"
+        assert "SECRET_REASONING" not in serialized
+        assert "KIRO_SIG==" not in serialized
+        assert "OPAQUE==" not in serialized

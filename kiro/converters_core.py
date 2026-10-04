@@ -45,6 +45,7 @@ from kiro.config import (
     AUTO_TRIM_PAYLOAD,
 )
 from kiro.payload_guards import check_payload_size, trim_payload_to_limit
+from kiro.reasoning import ADDITIONAL_FIELDS_KEY, ReasoningRequest, plan_reasoning
 
 
 # ==================================================================================================
@@ -1460,13 +1461,18 @@ def build_kiro_payload(
     tools: Optional[List[UnifiedTool]],
     conversation_id: str,
     profile_arn: str,
-    thinking_config: ThinkingConfig
+    thinking_config: ThinkingConfig,
+    reasoning: Optional[ReasoningRequest] = None
 ) -> KiroPayloadResult:
     """
     Builds complete payload for Kiro API from unified data.
     
     This is the main function that assembles the Kiro API payload from
     API-agnostic unified message and tool formats.
+    
+    Reasoning is handled in one of two ways, never both (see kiro.reasoning.plan_reasoning):
+    natively, by sending the client's setting to Kiro in `additionalModelRequestFields`,
+    or by fake reasoning, which injects thinking instructions into the prompt.
     
     Args:
         messages: List of messages in unified format (without system messages)
@@ -1475,7 +1481,8 @@ def build_kiro_payload(
         tools: List of tools in unified format (or None)
         conversation_id: Unique conversation ID
         profile_arn: AWS CodeWhisperer profile ARN
-        thinking_config: Thinking configuration from API adapter
+        thinking_config: Fake reasoning configuration from API adapter
+        reasoning: The client's reasoning setting for native reasoning (None = not specified)
     
     Returns:
         KiroPayloadResult with payload and tool documentation
@@ -1483,6 +1490,9 @@ def build_kiro_payload(
     Raises:
         ValueError: If there are no messages to send
     """
+    # Decide how reasoning is handled for this request: natively or by fake reasoning
+    reasoning_plan = plan_reasoning(model_id, reasoning)
+    
     # Process tools with long descriptions
     processed_tools, tool_documentation = process_tools_with_long_descriptions(tools)
     
@@ -1494,8 +1504,10 @@ def build_kiro_payload(
     if tool_documentation:
         full_system_prompt = full_system_prompt + tool_documentation if full_system_prompt else tool_documentation.strip()
     
-    # Add thinking mode legitimization to system prompt if enabled
-    thinking_system_addition = get_thinking_system_prompt_addition()
+    # Add thinking mode legitimization to system prompt if fake reasoning applies to this
+    # request. It must not accompany native reasoning: the model already thinks on its own,
+    # and on some models (claude-opus-5) this text gets the request declined upstream.
+    thinking_system_addition = get_thinking_system_prompt_addition() if reasoning_plan.use_fake_reasoning else ""
     if thinking_system_addition:
         full_system_prompt = full_system_prompt + thinking_system_addition if full_system_prompt else thinking_system_addition.strip()
     
@@ -1603,7 +1615,7 @@ def build_kiro_payload(
     # Skip injection for tool-result-only messages — they carry no user intent,
     # and injecting tags makes the model think the user sent an empty message.
     is_tool_result_only = current_message.tool_results and not extract_text_content(current_message.content).strip()
-    if current_message.role == "user" and not is_tool_result_only:
+    if current_message.role == "user" and not is_tool_result_only and reasoning_plan.use_fake_reasoning:
         current_content = inject_thinking_tags(current_content, thinking_config)
     
     # Build userInputMessage
@@ -1639,6 +1651,10 @@ def build_kiro_payload(
     # Add profileArn
     if profile_arn:
         payload["profileArn"] = profile_arn
+
+    # Native reasoning settings, in the same place the Kiro IDE puts them
+    if reasoning_plan.native_fields:
+        payload[ADDITIONAL_FIELDS_KEY] = reasoning_plan.native_fields
 
     # Payload size guard — auto-trim if enabled
     if AUTO_TRIM_PAYLOAD:

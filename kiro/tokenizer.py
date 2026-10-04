@@ -151,6 +151,12 @@ def count_message_tokens(messages: List[Dict[str, Any]], apply_claude_correction
                         elif item_type in {"image_url", "image"}:
                             # Estimate image as fixed cost to avoid significant undercount
                             total_tokens += 100
+                        elif item_type in {"thinking", "redacted_thinking"}:
+                            # Reasoning blocks replayed by the client are not sent to Kiro
+                            # (its history has no place for them), so they cost no input
+                            # tokens. Counting them - signatures run to hundreds of
+                            # characters - would inflate the estimate on every turn.
+                            continue
                         elif item_type == "tool_use":
                             total_tokens += count_tokens(item.get("id", ""), apply_claude_correction=False)
                             total_tokens += count_tokens(item.get("name", ""), apply_claude_correction=False)

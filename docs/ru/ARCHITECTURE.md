@@ -77,6 +77,7 @@ kiro-gateway/
 │   ├── debug_logger.py        # Отладочное логирование запросов
 │   ├── exceptions.py          # Обработчики исключений
 │   ├── thinking_parser.py     # Парсер thinking блоков
+│   ├── reasoning.py           # Собственные рассуждения модели (см. REASONING.md)
 │   │
 │   │   # ═══════════════════════════════════════════════════════
 │   │   # CORE LAYER - Общее ядро для всех API
@@ -311,6 +312,9 @@ OpenAI messages преобразуются в Kiro conversationState:
 | `auto` | `claude-sonnet-4.5` (алиас) |
 
 ### 3.7. Слой Парсинга (`kiro/parsers.py`)
+
+> Кадры с рассуждениями, причины остановки, отказы и покадровое чтение ответа описаны в [REASONING.md](REASONING.md).
+
 
 #### AwsEventStreamParser
 

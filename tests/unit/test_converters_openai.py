@@ -1846,9 +1846,12 @@ class TestBuildKiroPayloadIntegration:
     def test_extracts_and_passes_thinking_config(self, monkeypatch):
         """
         What it does: Verifies build_kiro_payload extracts thinking_config and passes to core
-        Purpose: Ensure end-to-end thinking configuration flow works
+        Purpose: Ensure end-to-end thinking configuration flow works for a model that
+                 has no native reasoning (fake reasoning is the fallback for such models)
         """
         print("Setting up mocks...")
+        from kiro.reasoning import reasoning_capabilities
+        reasoning_capabilities.mark_unsupported("claude-sonnet-4.5")
         monkeypatch.setattr("kiro.converters_core.FAKE_REASONING_ENABLED", True)
         monkeypatch.setattr("kiro.converters_core.FAKE_REASONING_BUDGET_CAP", 10000)
         
@@ -1875,3 +1878,194 @@ class TestBuildKiroPayloadIntegration:
         print(f"Checking for <max_thinking_length>{expected_budget}</max_thinking_length>...")
         assert f"<max_thinking_length>{expected_budget}</max_thinking_length>" in content
         assert "<thinking_mode>enabled</thinking_mode>" in content
+
+# ==================================================================================================
+# Native reasoning
+# ==================================================================================================
+
+from kiro.reasoning import ADDITIONAL_FIELDS_KEY, reasoning_capabilities
+
+
+def _openai_request(model="claude-opus-5", **kwargs):
+    """A minimal chat completion request."""
+    kwargs.setdefault("messages", [ChatMessage(role="user", content="Hello")])
+    return ChatCompletionRequest(model=model, **kwargs)
+
+
+def _current_content(payload):
+    return payload["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+
+
+class TestBuildKiroPayloadNativeReasoning:
+    """Tests for build_kiro_payload() with reasoning_effort on models that reason natively."""
+    
+    @pytest.mark.parametrize("effort, expected_effort", [
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "max"),
+    ])
+    def test_level_becomes_adaptive_thinking_at_that_effort(self, effort, expected_effort):
+        """
+        What it does: Converts each reasoning_effort level for claude-opus-5.
+        Purpose: Every level a client can choose must reach Kiro as its own setting.
+        """
+        payload = build_kiro_payload(_openai_request(reasoning_effort=effort), "conv", "arn:aws:test")
+        
+        print(f"{effort!r} -> {payload[ADDITIONAL_FIELDS_KEY]}")
+        assert payload[ADDITIONAL_FIELDS_KEY] == {
+            "thinking": {"type": "adaptive", "display": "summarized"},
+            "output_config": {"effort": expected_effort},
+        }
+    
+    def test_none_switches_thinking_off(self):
+        """
+        What it does: Converts reasoning_effort "none".
+        Purpose: claude-opus-5 thinks by default; "Off" in the client must switch it off.
+        """
+        payload = build_kiro_payload(_openai_request(reasoning_effort="none"), "conv", "arn:aws:test")
+        assert payload[ADDITIONAL_FIELDS_KEY] == {"thinking": {"type": "disabled"}}
+    
+    def test_no_reasoning_effort_sends_no_settings(self):
+        """
+        What it does: Converts a request without reasoning_effort.
+        Purpose: Nothing is sent; the model behaves as Kiro configures it by default.
+        """
+        payload = build_kiro_payload(_openai_request(), "conv", "arn:aws:test")
+        assert ADDITIONAL_FIELDS_KEY not in payload
+    
+    @pytest.mark.parametrize("effort", [None, "none", "low", "max"])
+    def test_native_model_never_gets_fake_reasoning_text(self, effort):
+        """
+        What it does: Converts requests for claude-opus-5 with fake reasoning switched on.
+        Purpose: The injected instructions get claude-opus-5 requests declined by Kiro
+                 (REASONING_EXTRACTION), so they must never be added for this model.
+        """
+        kwargs = {} if effort is None else {"reasoning_effort": effort}
+        
+        # The truncation recovery paragraph is a separate feature; switched off here so the
+        # check can be exact: nothing at all is added to the user's text.
+        with patch("kiro.converters_core.FAKE_REASONING_ENABLED", True):
+            with patch("kiro.converters_core.get_truncation_recovery_system_addition", return_value=""):
+                payload = build_kiro_payload(_openai_request(**kwargs), "conv", "arn:aws:test")
+        
+        content = _current_content(payload)
+        print(f"effort={effort!r} content={content!r}")
+        assert content == "Hello"
+    
+    def test_display_setting_is_used(self, monkeypatch):
+        """
+        What it does: Converts with NATIVE_REASONING_DISPLAY set to "omitted".
+        Purpose: OpenAI clients cannot choose a display; the setting decides.
+        """
+        monkeypatch.setattr("kiro.reasoning.NATIVE_REASONING_DISPLAY", "omitted")
+        
+        payload = build_kiro_payload(_openai_request(reasoning_effort="high"), "conv", "arn:aws:test")
+        
+        assert payload[ADDITIONAL_FIELDS_KEY]["thinking"] == {"type": "adaptive", "display": "omitted"}
+    
+    def test_unknown_model_with_level_is_tried_natively(self):
+        """
+        What it does: Converts a request with a level for a model the gateway knows nothing about.
+        Purpose: New Kiro models must work without editing a list; Kiro's answer then decides.
+        """
+        with patch("kiro.converters_core.FAKE_REASONING_ENABLED", True):
+            payload = build_kiro_payload(
+                _openai_request(model="claude-future-9", reasoning_effort="high"), "conv", "arn:aws:test"
+            )
+        
+        assert payload[ADDITIONAL_FIELDS_KEY]["output_config"] == {"effort": "high"}
+        assert "<thinking_mode>" not in _current_content(payload)
+    
+    def test_unknown_model_without_level_keeps_fake_reasoning(self):
+        """
+        What it does: Converts a request without a level for an unknown model, fake reasoning on.
+        Purpose: Setups that rely on fake reasoning for other models must not change.
+        """
+        with patch("kiro.converters_core.FAKE_REASONING_ENABLED", True):
+            payload = build_kiro_payload(_openai_request(model="claude-haiku-4.5"), "conv", "arn:aws:test")
+        
+        assert ADDITIONAL_FIELDS_KEY not in payload
+        assert "<thinking_mode>enabled</thinking_mode>" in _current_content(payload)
+    
+    def test_model_known_as_unsupported_gets_fake_reasoning_with_budget(self):
+        """
+        What it does: Converts a request with a level for a model Kiro rejected the settings for.
+        Purpose: After the rejection is learned, the level drives fake reasoning as before.
+        """
+        reasoning_capabilities.mark_unsupported("claude-haiku-4.5")
+        
+        with patch("kiro.converters_core.FAKE_REASONING_ENABLED", True):
+            with patch("kiro.converters_core.FAKE_REASONING_BUDGET_CAP", 0):
+                payload = build_kiro_payload(
+                    _openai_request(model="claude-haiku-4.5", reasoning_effort="max", max_tokens=10000),
+                    "conv", "arn:aws:test",
+                )
+        
+        assert ADDITIONAL_FIELDS_KEY not in payload
+        assert "<max_thinking_length>9500</max_thinking_length>" in _current_content(payload)
+    
+    def test_native_reasoning_disabled_restores_old_behaviour(self, monkeypatch):
+        """
+        What it does: Converts with NATIVE_REASONING switched off.
+        Purpose: The switch must restore the previous behaviour exactly, even for claude-opus-5.
+        """
+        monkeypatch.setattr("kiro.reasoning.NATIVE_REASONING_ENABLED", False)
+        
+        with patch("kiro.converters_core.FAKE_REASONING_ENABLED", True):
+            payload = build_kiro_payload(_openai_request(reasoning_effort="high"), "conv", "arn:aws:test")
+        
+        assert ADDITIONAL_FIELDS_KEY not in payload
+        assert "<thinking_mode>enabled</thinking_mode>" in _current_content(payload)
+    
+    def test_settings_do_not_depend_on_tools_or_history(self):
+        """
+        What it does: Converts a multi-turn request with tools and a tool result as the last turn.
+        Purpose: The settings are per request and must be present on every turn of an agent loop.
+        """
+        request = _openai_request(
+            reasoning_effort="xhigh",
+            tools=[Tool(type="function", function=ToolFunction(
+                name="read_file", description="Read", parameters={"type": "object", "properties": {}}
+            ))],
+            messages=[
+                ChatMessage(role="user", content="Read it"),
+                ChatMessage(role="assistant", content="", tool_calls=[
+                    {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                ]),
+                ChatMessage(role="tool", tool_call_id="call_1", content="file body"),
+            ],
+        )
+        
+        payload = build_kiro_payload(request, "conv", "arn:aws:test")
+        
+        assert payload[ADDITIONAL_FIELDS_KEY]["output_config"] == {"effort": "xhigh"}
+
+
+class TestReasoningEffortToBudgetMax:
+    """Tests for the "max" level in the fake reasoning budget."""
+    
+    def test_max_has_a_budget(self):
+        """
+        What it does: Verifies "max" maps to a budget instead of raising.
+        Purpose: The request model now accepts "max"; the fake reasoning path must cope with it.
+        """
+        assert reasoning_effort_to_budget(10000, "max") == 9500
+    
+    def test_max_is_not_below_xhigh(self):
+        """
+        What it does: Verifies "max" never yields less thinking than "xhigh".
+        Purpose: Levels must stay ordered.
+        """
+        assert reasoning_effort_to_budget(8000, "max") >= reasoning_effort_to_budget(8000, "xhigh")
+    
+    def test_extract_thinking_config_accepts_max(self):
+        """
+        What it does: Verifies the fake reasoning configuration is built for "max".
+        Purpose: Guard against a KeyError on the new level.
+        """
+        config = extract_thinking_config_from_openai(_openai_request(reasoning_effort="max", max_tokens=4000))
+        assert config.enabled is True
+        assert config.budget_tokens == 3800

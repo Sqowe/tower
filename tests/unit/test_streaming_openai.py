@@ -1485,3 +1485,522 @@ class TestStreamingOpenaiTruncationDetection:
         # Should extract "length" from streaming chunks
         assert result["choices"][0]["finish_reason"] == "length"
         print("✓ collect_stream_response extracts finish_reason correctly")
+
+# ==================================================================================================
+# Native reasoning and refusals
+# ==================================================================================================
+
+def _parse_openai_chunks(chunks):
+    """Parses SSE chunks into the list of JSON objects they carry (without [DONE])."""
+    parsed = []
+    for chunk in chunks:
+        payload = chunk[len("data: "):].strip()
+        if payload and payload != "[DONE]":
+            parsed.append(json.loads(payload))
+    return parsed
+
+
+async def _run_openai_stream(events, mock_http_client, mock_response, mock_model_cache, mock_auth_manager,
+                             handling="as_reasoning_content"):
+    """Runs the OpenAI streaming formatter over the given KiroEvents and returns its chunks."""
+    async def mock_parse_kiro_stream(*args, **kwargs):
+        for event in events:
+            yield event
+    
+    chunks = []
+    with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+        with patch('kiro.streaming_openai.FAKE_REASONING_HANDLING', handling):
+            async for chunk in stream_kiro_to_openai(
+                mock_http_client, mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+            ):
+                chunks.append(chunk)
+    return chunks
+
+
+REFUSAL = {
+    "category": "REASONING_EXTRACTION",
+    "explanation": "The selected model cannot continue this conversation.",
+}
+
+
+class TestStreamingOpenaiNativeReasoning:
+    """Tests for the model's own reasoning in OpenAI streaming."""
+    
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("handling", ["as_reasoning_content", "remove", "pass", "strip_tags"])
+    async def test_native_reasoning_always_goes_to_reasoning_content(
+        self, handling, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies native reasoning is sent as reasoning_content in every handling mode.
+        Goal: FAKE_REASONING_HANDLING governs fake reasoning only; the model's own reasoning
+              must not be turned into answer text by it.
+        """
+        events = [
+            KiroEvent(type="thinking", thinking_content="Counting multiples", thinking_is_native=True),
+            KiroEvent(type="content", content="381"),
+            KiroEvent(type="context_usage", context_usage_percentage=1.0),
+        ]
+        
+        chunks = _parse_openai_chunks(await _run_openai_stream(
+            events, mock_http_client, mock_response, mock_model_cache, mock_auth_manager, handling
+        ))
+        
+        deltas = [c["choices"][0]["delta"] for c in chunks]
+        print(f"[{handling}] deltas: {deltas}")
+        assert {"role": "assistant", "reasoning_content": "Counting multiples"} in deltas
+        assert all("Counting multiples" not in (d.get("content") or "") for d in deltas)
+    
+    @pytest.mark.asyncio
+    async def test_fake_reasoning_still_follows_handling_mode(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies reasoning extracted from tags still becomes content in "pass" mode.
+        Goal: The existing behaviour of fake reasoning must not change.
+        """
+        events = [
+            KiroEvent(type="thinking", thinking_content="<thinking>fake</thinking>"),
+            KiroEvent(type="content", content="answer"),
+        ]
+        
+        chunks = _parse_openai_chunks(await _run_openai_stream(
+            events, mock_http_client, mock_response, mock_model_cache, mock_auth_manager, "pass"
+        ))
+        
+        deltas = [c["choices"][0]["delta"] for c in chunks]
+        assert deltas[0] == {"role": "assistant", "content": "<thinking>fake</thinking>"}
+        assert all("reasoning_content" not in d for d in deltas)
+    
+    @pytest.mark.asyncio
+    async def test_signature_event_produces_no_chunk(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies a reasoning signature produces nothing in the OpenAI format.
+        Goal: OpenAI has no field for it; it must neither leak into text nor break the stream.
+        """
+        events = [
+            KiroEvent(type="thinking", thinking_content="thought", thinking_is_native=True),
+            KiroEvent(type="thinking_signature", thinking_signature="SIG=="),
+            KiroEvent(type="content", content="answer"),
+        ]
+        
+        raw = await _run_openai_stream(events, mock_http_client, mock_response, mock_model_cache, mock_auth_manager)
+        
+        assert all("SIG==" not in chunk for chunk in raw)
+        assert raw[-1] == "data: [DONE]\n\n"
+    
+    @pytest.mark.asyncio
+    async def test_reasoning_only_response_finishes_normally(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies a response with reasoning and a tool call but no text is well formed.
+        Goal: This is the common shape of an agent turn on a thinking model.
+        """
+        events = [
+            KiroEvent(type="thinking", thinking_content="I should read the file", thinking_is_native=True),
+            KiroEvent(type="stop", stop_reason="TOOL_USE"),
+            KiroEvent(type="tool_use", tool_use={
+                "id": "t1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a"}'}
+            }),
+        ]
+        
+        chunks = _parse_openai_chunks(await _run_openai_stream(
+            events, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+        ))
+        
+        assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+        assert any("tool_calls" in c["choices"][0]["delta"] for c in chunks)
+        assert chunks[0]["choices"][0]["delta"]["reasoning_content"] == "I should read the file"
+    
+    @pytest.mark.asyncio
+    async def test_reasoning_counts_towards_completion_tokens(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies reasoning text is included in completion_tokens.
+        Goal: Reasoning is output the user pays for; usage must reflect it.
+        """
+        with_reasoning = _parse_openai_chunks(await _run_openai_stream(
+            [KiroEvent(type="thinking", thinking_content="a long chain of reasoning " * 20, thinking_is_native=True),
+             KiroEvent(type="content", content="ok")],
+            mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+        ))
+        without = _parse_openai_chunks(await _run_openai_stream(
+            [KiroEvent(type="content", content="ok")],
+            mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+        ))
+        
+        assert with_reasoning[-1]["usage"]["completion_tokens"] > without[-1]["usage"]["completion_tokens"]
+
+
+class TestStreamingOpenaiRefusal:
+    """Tests for a request Kiro declined, in OpenAI streaming."""
+    
+    @pytest.mark.asyncio
+    async def test_refusal_sets_content_filter_and_refusal_text(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies a refusal yields finish_reason "content_filter" and a refusal field.
+        Goal: This used to be an empty answer with finish_reason "stop" - indistinguishable
+              from the model simply saying nothing.
+        """
+        events = [
+            KiroEvent(type="stop", stop_reason="CONTENT_FILTERED", refusal=REFUSAL),
+            KiroEvent(type="context_usage", context_usage_percentage=0.7),
+        ]
+        
+        raw = await _run_openai_stream(events, mock_http_client, mock_response, mock_model_cache, mock_auth_manager)
+        chunks = _parse_openai_chunks(raw)
+        
+        print(f"Chunks: {chunks}")
+        assert len(chunks) == 2
+        assert chunks[0]["choices"][0]["delta"] == {
+            "refusal": "The selected model cannot continue this conversation. "
+                       "(Kiro refusal category: REASONING_EXTRACTION)",
+            "role": "assistant",
+        }
+        assert chunks[0]["choices"][0]["finish_reason"] is None
+        assert chunks[1]["choices"][0]["finish_reason"] == "content_filter"
+        assert chunks[1]["choices"][0]["delta"] == {}
+        assert "usage" in chunks[1]
+        assert raw[-1] == "data: [DONE]\n\n"
+    
+    @pytest.mark.asyncio
+    async def test_refusal_never_appears_as_answer_text(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies the explanation is not sent as content.
+        Goal: Content is replayed to the model on the next turn; Kiro's explanation is not
+              something the assistant said.
+        """
+        events = [KiroEvent(type="stop", stop_reason="CONTENT_FILTERED", refusal=REFUSAL)]
+        
+        chunks = _parse_openai_chunks(await _run_openai_stream(
+            events, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+        ))
+        
+        assert all("content" not in c["choices"][0]["delta"] for c in chunks)
+    
+    @pytest.mark.asyncio
+    async def test_refusal_after_partial_content_keeps_single_role(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies a refusal that follows some text does not repeat the role.
+        Goal: The role belongs to the first chunk only.
+        """
+        events = [
+            KiroEvent(type="content", content="I started to "),
+            KiroEvent(type="stop", stop_reason="CONTENT_FILTERED", refusal=REFUSAL),
+            KiroEvent(type="context_usage", context_usage_percentage=0.7),
+        ]
+        
+        chunks = _parse_openai_chunks(await _run_openai_stream(
+            events, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+        ))
+        
+        deltas = [c["choices"][0]["delta"] for c in chunks]
+        print(f"Deltas: {deltas}")
+        assert sum(1 for d in deltas if "role" in d) == 1
+        assert deltas[0] == {"role": "assistant", "content": "I started to "}
+        assert "refusal" in deltas[1] and "role" not in deltas[1]
+        assert chunks[-1]["choices"][0]["finish_reason"] == "content_filter"
+    
+    @pytest.mark.asyncio
+    async def test_refusal_wins_over_truncation_and_tool_calls(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies a refusal decides the finish reason even with text and no
+                      completion signal, and even with a tool call present.
+        Goal: Of everything that can be true at once, the refusal is what the user must learn.
+        """
+        events = [
+            KiroEvent(type="content", content="partial"),
+            KiroEvent(type="stop", stop_reason="CONTENT_FILTERED", refusal=REFUSAL),
+            KiroEvent(type="tool_use", tool_use={
+                "id": "t1", "type": "function", "function": {"name": "f", "arguments": "{}"}
+            }),
+        ]
+        
+        chunks = _parse_openai_chunks(await _run_openai_stream(
+            events, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+        ))
+        
+        assert chunks[-1]["choices"][0]["finish_reason"] == "content_filter"
+    
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("refusal, expected_fragment", [
+        ({"category": "", "explanation": ""}, "The model declined"),
+        ({"category": "CYBER", "explanation": ""}, "CYBER"),
+        ({}, "The model declined"),
+    ])
+    async def test_refusal_without_details_still_has_text(
+        self, refusal, expected_fragment, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies an unexplained refusal still produces readable text.
+        Goal: The refusal field must never be empty.
+        """
+        events = [KiroEvent(type="stop", stop_reason="CONTENT_FILTERED", refusal=refusal)]
+        
+        chunks = _parse_openai_chunks(await _run_openai_stream(
+            events, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+        ))
+        
+        assert expected_fragment in chunks[0]["choices"][0]["delta"]["refusal"]
+    
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_reason, expected", [("END_TURN", "stop"), ("SOMETHING_NEW", "stop"), (None, "stop")])
+    async def test_stop_without_refusal_does_not_change_finish_reason(
+        self, stop_reason, expected, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies an ordinary or unknown stop reason leaves finish_reason as before.
+        Goal: Only a refusal changes the outcome; Kiro adding a stop reason must break nothing.
+        """
+        events = [
+            KiroEvent(type="content", content="hello"),
+            KiroEvent(type="stop", stop_reason=stop_reason),
+            KiroEvent(type="context_usage", context_usage_percentage=1.0),
+        ]
+        
+        chunks = _parse_openai_chunks(await _run_openai_stream(
+            events, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+        ))
+        
+        assert chunks[-1]["choices"][0]["finish_reason"] == expected
+        assert all("refusal" not in c["choices"][0]["delta"] for c in chunks)
+
+
+class TestCollectStreamResponseNativeReasoningAndRefusal:
+    """Tests for non-streaming OpenAI responses with native reasoning and refusals."""
+    
+    @pytest.mark.asyncio
+    async def test_collects_native_reasoning(self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Verifies native reasoning lands in message.reasoning_content.
+        Goal: Streaming and non-streaming must offer the same thing.
+        """
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="thinking", thinking_content="step 1, ", thinking_is_native=True)
+            yield KiroEvent(type="thinking", thinking_content="step 2", thinking_is_native=True)
+            yield KiroEvent(type="content", content="381")
+        
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.FAKE_REASONING_HANDLING', 'remove'):
+                result = await collect_stream_response(
+                    mock_http_client, mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+                )
+        
+        message = result["choices"][0]["message"]
+        print(f"Message: {message}")
+        assert message["reasoning_content"] == "step 1, step 2"
+        assert message["content"] == "381"
+        assert "refusal" not in message
+    
+    @pytest.mark.asyncio
+    async def test_collects_refusal(self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Verifies a refusal lands in message.refusal with finish_reason "content_filter".
+        Goal: A non-streaming client must be told about a declined request as well.
+        """
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="stop", stop_reason="CONTENT_FILTERED", refusal=REFUSAL)
+        
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            result = await collect_stream_response(
+                mock_http_client, mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+            )
+        
+        choice = result["choices"][0]
+        print(f"Choice: {choice}")
+        assert choice["finish_reason"] == "content_filter"
+        assert choice["message"]["content"] == ""
+        assert "REASONING_EXTRACTION" in choice["message"]["refusal"]
+        assert choice["message"]["refusal"].startswith("The selected model cannot continue")
+    
+    @pytest.mark.asyncio
+    async def test_normal_response_has_no_refusal_field(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies an ordinary response has no refusal field.
+        Goal: The field must appear only when there is a refusal.
+        """
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="hello")
+            yield KiroEvent(type="stop", stop_reason="END_TURN")
+            yield KiroEvent(type="context_usage", context_usage_percentage=1.0)
+        
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            result = await collect_stream_response(
+                mock_http_client, mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+            )
+        
+        assert "refusal" not in result["choices"][0]["message"]
+        assert result["choices"][0]["finish_reason"] == "stop"
+
+
+class TestStreamingOpenaiFromRealFrames:
+    """Tests that run real framed bytes through the whole OpenAI formatter, parser included."""
+    
+    @staticmethod
+    def _response(chunks):
+        response = AsyncMock()
+        response.status_code = 200
+        response.aclose = AsyncMock()
+        
+        async def aiter_bytes():
+            for chunk in chunks:
+                yield chunk
+        
+        response.aiter_bytes = aiter_bytes
+        return response
+    
+    @pytest.mark.asyncio
+    async def test_reasoning_answer_and_credits_from_frames(self, mock_http_client, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Streams a framed response with reasoning, text, stop and metering.
+        Goal: Verify nothing is lost between Kiro's bytes and the client's chunks, including
+              credit usage, which the old parser never saw.
+        """
+        from conftest import (
+            create_kiro_content_frame, create_kiro_context_usage_frame, create_kiro_metadata_frame,
+            create_kiro_metering_frame, create_kiro_reasoning_frame, create_kiro_reasoning_signature_frame,
+        )
+        response = self._response([
+            create_kiro_reasoning_frame("Multiples of 3: 333. "),
+            create_kiro_reasoning_frame("Multiples of 7: 142.") + create_kiro_reasoning_signature_frame("SIG=="),
+            create_kiro_content_frame("381 integers."),
+            create_kiro_metadata_frame("END_TURN") + create_kiro_context_usage_frame(0.8)
+            + create_kiro_metering_frame(0.0921),
+        ])
+        
+        chunks = []
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            async for chunk in stream_kiro_to_openai(
+                mock_http_client, response, "claude-opus-5", mock_model_cache, mock_auth_manager
+            ):
+                chunks.append(chunk)
+        
+        parsed = _parse_openai_chunks(chunks)
+        reasoning = "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in parsed)
+        content = "".join(c["choices"][0]["delta"].get("content", "") for c in parsed)
+        print(f"reasoning={reasoning!r} content={content!r} final={parsed[-1]}")
+        assert reasoning == "Multiples of 3: 333. Multiples of 7: 142."
+        assert content == "381 integers."
+        assert parsed[-1]["choices"][0]["finish_reason"] == "stop"
+        assert parsed[-1]["usage"]["credits_used"] == 0.0921
+    
+    @pytest.mark.asyncio
+    async def test_real_kiro_refusal_bytes(self, mock_http_client, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Streams the refusal response recorded from the real Kiro API.
+        Goal: The exact bytes that used to produce a silent empty answer must now produce
+              an explicit refusal.
+        """
+        from test_parsers import REAL_KIRO_REFUSAL_RESPONSE
+        response = self._response([REAL_KIRO_REFUSAL_RESPONSE])
+        
+        chunks = []
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+            async for chunk in stream_kiro_to_openai(
+                mock_http_client, response, "claude-opus-5", mock_model_cache, mock_auth_manager
+            ):
+                chunks.append(chunk)
+        
+        parsed = _parse_openai_chunks(chunks)
+        print(f"Chunks: {parsed}")
+        assert parsed[-1]["choices"][0]["finish_reason"] == "content_filter"
+        assert "REASONING_EXTRACTION" in parsed[0]["choices"][0]["delta"]["refusal"]
+        assert parsed[-1]["usage"]["completion_tokens"] == 0
+
+
+# ==================================================================================================
+# Reporting a failure inside the stream
+# ==================================================================================================
+
+from fastapi import HTTPException as _HTTPException
+
+from kiro.streaming_core import KiroStreamError
+from kiro.streaming_openai import format_stream_error_chunk
+
+
+class TestFormatStreamErrorChunk:
+    """Tests for format_stream_error_chunk()."""
+    
+    @staticmethod
+    def _parse(chunk):
+        assert chunk.startswith("data: ") and chunk.endswith("\n\n")
+        return json.loads(chunk[len("data: "):])
+    
+    def test_kiro_stream_error(self):
+        """
+        What it does: Formats a failure Kiro reported inside the stream.
+        Goal: The client must see Kiro's own words, not an answer that just stops.
+        """
+        chunk = format_stream_error_chunk(KiroStreamError("throttlingException", "Too many requests"))
+        
+        payload = self._parse(chunk)
+        print(f"Payload: {payload}")
+        assert payload == {"error": {
+            "message": "Kiro reported an error while responding (throttlingException): Too many requests",
+            "type": "kiro_api_error",
+            "code": 500,
+        }}
+    
+    def test_http_exception_uses_detail_and_status(self):
+        """
+        What it does: Formats an HTTPException, whose message lives in `detail`.
+        Goal: The first-token timeout error is raised this way; its text and 504 must survive.
+        """
+        chunk = format_stream_error_chunk(_HTTPException(status_code=504, detail="Model did not respond within 15s"))
+        
+        payload = self._parse(chunk)
+        assert payload["error"]["message"] == "Model did not respond within 15s"
+        assert payload["error"]["code"] == 504
+    
+    def test_exception_without_message_uses_its_type(self):
+        """
+        What it does: Formats an exception that has no text.
+        Goal: httpx.ReadTimeout often has an empty message; the client must still be told something.
+        """
+        import httpx
+        
+        payload = self._parse(format_stream_error_chunk(httpx.ReadTimeout("")))
+        
+        assert payload["error"]["message"] == "ReadTimeout"
+    
+    def test_non_ascii_message_is_kept_readable(self):
+        """
+        What it does: Formats a message with non-ASCII characters.
+        Goal: The text must reach the client as written, not as escape sequences.
+        """
+        chunk = format_stream_error_chunk(ValueError("Ошибка — сбой"))
+        
+        assert "Ошибка — сбой" in chunk
+    
+    def test_message_with_quotes_and_newlines_stays_valid_json(self):
+        """
+        What it does: Formats a message containing characters that need escaping.
+        Goal: A broken data line would hide the error instead of reporting it.
+        """
+        payload = self._parse(format_stream_error_chunk(RuntimeError('bad "value"\nline two')))
+        
+        assert payload["error"]["message"] == 'bad "value"\nline two'
+    
+    def test_non_integer_status_code_falls_back_to_500(self):
+        """
+        What it does: Formats an exception whose status_code attribute is not a number.
+        Goal: `code` must always be an integer.
+        """
+        error = RuntimeError("x")
+        error.status_code = "oops"
+        
+        assert self._parse(format_stream_error_chunk(error))["error"]["code"] == 500

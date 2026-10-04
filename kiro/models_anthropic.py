@@ -65,6 +65,24 @@ class ThinkingContentBlock(BaseModel):
     signature: str = ""
 
 
+class RedactedThinkingContentBlock(BaseModel):
+    """
+    Redacted thinking content block in Anthropic format.
+
+    Kiro never produces these, but a client that carries a conversation over from the
+    Anthropic API replays them. They are accepted and left out of the Kiro request.
+
+    Attributes:
+        type: Always "redacted_thinking"
+        data: Opaque encrypted reasoning
+    """
+
+    type: Literal["redacted_thinking"] = "redacted_thinking"
+    data: str = ""
+
+    model_config = {"extra": "allow"}
+
+
 class ToolUseContentBlock(BaseModel):
     """
     Tool use content block in Anthropic format.
@@ -162,14 +180,37 @@ class ImageContentBlock(BaseModel):
     source: Union[Base64ImageSource, URLImageSource]
 
 
+class ToolChangeContentBlock(BaseModel):
+    """
+    Mid-conversation tool change block in Anthropic format.
+
+    Sent inside a system-role message to make a tool available (`tool_addition`) or to
+    withdraw it (`tool_removal`) from that point of the conversation on. The tool itself
+    is declared in the request's `tools` list; the block refers to it by name:
+
+        {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "search"}}
+
+    Attributes:
+        type: "tool_addition" or "tool_removal"
+        tool: Reference to the tool (a dict with the tool's `name`)
+    """
+
+    type: Literal["tool_addition", "tool_removal"]
+    tool: Dict[str, Any]
+
+    model_config = {"extra": "allow"}
+
+
 # Union type for all content blocks (including images and thinking)
 ContentBlock = Union[
     TextContentBlock,
     ThinkingContentBlock,
+    RedactedThinkingContentBlock,
     ImageContentBlock,
     ToolUseContentBlock,
     ToolResultContentBlock,
     ToolReferenceContentBlock,
+    ToolChangeContentBlock,
 ]
 
 
@@ -182,13 +223,23 @@ class AnthropicMessage(BaseModel):
     """
     Message in Anthropic format.
 
+    Besides user and assistant turns, the Anthropic API accepts system-role messages inside
+    the conversation on newer models. Clients use them for three things:
+
+    - an operator instruction that arrives mid-conversation (text content)
+    - a change of reasoning effort from that point on (empty content plus `output_config`)
+    - a change of the available tools (`tool_addition` / `tool_removal` blocks)
+
     Attributes:
-        role: Message role (user or assistant)
+        role: Message role (user, assistant or system)
         content: Message content (string or list of content blocks)
+        output_config: Per-message output settings; only `effort` is used, and only on
+            system-role messages
     """
 
-    role: Literal["user", "assistant"]
+    role: Literal["user", "assistant", "system"]
     content: Union[str, List[ContentBlock]]
+    output_config: Optional[Dict[str, Any]] = None
 
     model_config = {"extra": "allow"}
 
@@ -211,6 +262,7 @@ class AnthropicTool(BaseModel):
         name: Tool name (must match pattern ^[a-zA-Z0-9_-]{1,64}$)
         description: Tool description (optional but recommended)
         input_schema: JSON Schema for tool parameters (required for user-defined tools)
+        defer_loading: Whether the tool is declared but not yet available to the model
         max_uses: Maximum uses per conversation (server-side tools, optional)
         allowed_domains: Allowed domains for web_search (optional)
         blocked_domains: Blocked domains for web_search (optional)
@@ -225,6 +277,10 @@ class AnthropicTool(BaseModel):
     description: Optional[str] = None
     input_schema: Optional[Dict[str, Any]] = None  # Now optional for server-side tools
     
+    # Deferred tool (Anthropic spec): declared but not available to the model until a
+    # `tool_addition` block makes it available. See converters_anthropic.resolve_active_tools.
+    defer_loading: Optional[bool] = None
+
     # Server-side tool parameters (Anthropic spec - accepted but not enforced)
     max_uses: Optional[int] = None
     allowed_domains: Optional[List[str]] = None
@@ -311,6 +367,8 @@ class AnthropicMessagesRequest(BaseModel):
         top_k: Top-k sampling
         stop_sequences: Custom stop sequences
         metadata: Request metadata
+        thinking: Reasoning settings ({"type": "adaptive" | "enabled" | "disabled", ...})
+        output_config: Output settings; `effort` sets the reasoning effort
     """
 
     model: str
@@ -323,6 +381,9 @@ class AnthropicMessagesRequest(BaseModel):
 
     # Extended thinking (official Anthropic parameter)
     thinking: Optional[Dict[str, Any]] = None
+
+    # Output settings (official Anthropic parameter); `effort` controls reasoning effort
+    output_config: Optional[Dict[str, Any]] = None
 
     # Tools
     tools: Optional[List[AnthropicTool]] = None

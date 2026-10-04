@@ -51,6 +51,7 @@ from kiro.streaming_anthropic import (
     stream_with_first_token_retry_anthropic,
 )
 from kiro.http_client import KiroHttpClient
+from kiro.reasoning import send_with_reasoning_negotiation
 from kiro.utils import generate_conversation_id
 from kiro.tokenizer import estimate_request_tokens
 from kiro.config import WEB_SEARCH_ENABLED
@@ -430,12 +431,11 @@ async def messages(
                 system_for_tokenizer = request_data.system
             
             try:
-                # Make request to Kiro API
-                response = await http_client.request_with_retry(
-                    "POST",
-                    url,
+                # Make request to Kiro API. If Kiro rejects the native reasoning settings,
+                # they are corrected or dropped and the request is sent again.
+                response = await send_with_reasoning_negotiation(
+                    lambda: http_client.request_with_retry("POST", url, kiro_payload, stream=True),
                     kiro_payload,
-                    stream=True
                 )
                 
                 if response.status_code == 200:
@@ -748,11 +748,11 @@ async def messages(
         # Make request to Kiro API (for both streaming and non-streaming modes)
         # Important: we wait for Kiro response BEFORE returning StreamingResponse,
         # so that we can return proper HTTP error codes if Kiro fails
-        response = await http_client.request_with_retry(
-            "POST",
-            url,
+        # If Kiro rejects the native reasoning settings, they are corrected or dropped
+        # and the request is sent again.
+        response = await send_with_reasoning_negotiation(
+            lambda: http_client.request_with_retry("POST", url, kiro_payload, stream=True),
             kiro_payload,
-            stream=True
         )
         
         if response.status_code != 200:

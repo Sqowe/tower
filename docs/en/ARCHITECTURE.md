@@ -77,6 +77,7 @@ kiro-gateway/
 │   ├── debug_logger.py        # Debug request logging
 │   ├── exceptions.py          # Exception handlers
 │   ├── thinking_parser.py     # Thinking blocks parser
+│   ├── reasoning.py           # Native reasoning settings (see REASONING.md)
 │   │
 │   │   # ═══════════════════════════════════════════════════════
 │   │   # CORE LAYER - Shared core for all APIs
@@ -311,6 +312,9 @@ External model names are converted to internal Kiro IDs:
 | `auto` | `claude-sonnet-4.5` (alias) |
 
 ### 3.7. Parsing Layer (`kiro/parsers.py`)
+
+> Reasoning frames, stop reasons, refusals and the frame-by-frame reading of the response are described in [REASONING.md](REASONING.md).
+
 
 #### AwsEventStreamParser
 

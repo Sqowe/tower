@@ -68,7 +68,8 @@ class KiroEvent:
     This format is API-agnostic and can be converted to both OpenAI and Anthropic formats.
     
     Attributes:
-        type: Event type (content, thinking, tool_use, usage, context_usage, error)
+        type: Event type (content, thinking, thinking_signature, tool_use, usage,
+            context_usage, stop)
         content: Text content (for content events)
         thinking_content: Thinking/reasoning content (for thinking events)
         tool_use: Tool use data (for tool_use events)
@@ -76,6 +77,14 @@ class KiroEvent:
         context_usage_percentage: Context usage percentage (for context_usage events)
         is_first_thinking_chunk: Whether this is the first thinking chunk
         is_last_thinking_chunk: Whether this is the last thinking chunk
+        thinking_is_native: True when the thinking content is the model's own reasoning
+            sent by Kiro, False when it was extracted from tags by fake reasoning
+        thinking_signature: Signature closing a native reasoning block
+            (for thinking_signature events)
+        stop_reason: Kiro's stop reason, e.g. END_TURN, TOOL_USE, CONTENT_FILTERED
+            (for stop events)
+        refusal: {"category": ..., "explanation": ...} when Kiro declined the request
+            (for stop events)
     """
     type: str
     content: Optional[str] = None
@@ -85,6 +94,10 @@ class KiroEvent:
     context_usage_percentage: Optional[float] = None
     is_first_thinking_chunk: bool = False
     is_last_thinking_chunk: bool = False
+    thinking_is_native: bool = False
+    thinking_signature: Optional[str] = None
+    stop_reason: Optional[str] = None
+    refusal: Optional[Dict[str, str]] = None
 
 
 @dataclass
@@ -98,17 +111,85 @@ class StreamResult:
         tool_calls: List of tool calls
         usage: Usage information
         context_usage_percentage: Context usage percentage from Kiro API
+        thinking_is_native: True when the thinking content is the model's own reasoning
+        thinking_signature: Signature of the native reasoning block, if Kiro sent one
+        stop_reason: Kiro's stop reason, if Kiro sent one
+        refusal: {"category": ..., "explanation": ...} when Kiro declined the request
     """
     content: str = ""
     thinking_content: str = ""
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)
     usage: Optional[Dict[str, Any]] = None
     context_usage_percentage: Optional[float] = None
+    thinking_is_native: bool = False
+    thinking_signature: Optional[str] = None
+    stop_reason: Optional[str] = None
+    refusal: Optional[Dict[str, str]] = None
 
 
 class FirstTokenTimeoutError(Exception):
     """Exception raised when first token timeout occurs."""
     pass
+
+
+class KiroStreamError(Exception):
+    """
+    Exception raised when Kiro reports a failure inside the response stream.
+    
+    Kiro answers HTTP 200 and can still fail afterwards: the failure then arrives as a
+    frame of the stream. Raising it makes the client see an error instead of a response
+    that silently ends.
+    
+    Attributes:
+        exception_type: Kiro's name for the failure (e.g. "throttlingException")
+        upstream_message: Kiro's message for the failure
+    """
+    
+    def __init__(self, exception_type: str, upstream_message: str):
+        """
+        Initializes the error.
+        
+        Args:
+            exception_type: Kiro's name for the failure
+            upstream_message: Kiro's message for the failure
+        """
+        self.exception_type = exception_type
+        self.upstream_message = upstream_message
+        details = f": {upstream_message}" if upstream_message else ""
+        super().__init__(f"Kiro reported an error while responding ({exception_type}){details}")
+
+
+# ==================================================================================================
+# Refusals
+# ==================================================================================================
+
+# Kiro's stop reason for a request it declined to answer
+STOP_REASON_CONTENT_FILTERED = "CONTENT_FILTERED"
+
+# Text used when Kiro declines without explaining
+DEFAULT_REFUSAL_EXPLANATION = "The model declined to answer this request."
+
+
+def format_refusal_message(refusal: Dict[str, str]) -> str:
+    """
+    Builds the text shown to a user when Kiro declined the request.
+    
+    Kiro's own explanation comes first, because it tells the user what to do next; the
+    category follows, because it tells what triggered the refusal.
+    
+    Args:
+        refusal: {"category": ..., "explanation": ...} from a stop event
+    
+    Returns:
+        Message for the user
+    
+    Example:
+        >>> format_refusal_message({"category": "CYBER", "explanation": "Cannot continue."})
+        'Cannot continue. (Kiro refusal category: CYBER)'
+    """
+    explanation = (refusal.get("explanation") or "").strip() or DEFAULT_REFUSAL_EXPLANATION
+    category = (refusal.get("category") or "").strip()
+    return f"{explanation} (Kiro refusal category: {category})" if category else explanation
 
 
 # ==================================================================================================
@@ -366,6 +447,28 @@ async def _process_chunk(
                 # No thinking parser - pass through as-is
                 yield KiroEvent(type="content", content=content)
         
+        elif event["type"] == "reasoning":
+            # The model's own reasoning, sent by Kiro as separate frames
+            yield KiroEvent(type="thinking", thinking_content=event["data"], thinking_is_native=True)
+        
+        elif event["type"] == "reasoning_signature":
+            yield KiroEvent(type="thinking_signature", thinking_signature=event["data"])
+        
+        elif event["type"] == "stop":
+            yield KiroEvent(
+                type="stop",
+                stop_reason=event["data"].get("stop_reason"),
+                refusal=event["data"].get("refusal"),
+            )
+        
+        elif event["type"] == "exception":
+            failure = event["data"]
+            logger.error(
+                f"Kiro reported a failure inside the response stream: "
+                f"{failure.get('exception_type')}: {failure.get('message')}"
+            )
+            raise KiroStreamError(failure.get("exception_type") or "unknown", failure.get("message") or "")
+        
         elif event["type"] == "usage":
             yield KiroEvent(type="usage", usage=event["data"])
         
@@ -406,6 +509,13 @@ async def collect_stream_to_result(
         elif event.type == "thinking" and event.thinking_content:
             result.thinking_content += event.thinking_content
             full_content_for_bracket_tools += event.thinking_content
+            if event.thinking_is_native:
+                result.thinking_is_native = True
+        elif event.type == "thinking_signature" and event.thinking_signature:
+            result.thinking_signature = event.thinking_signature
+        elif event.type == "stop":
+            result.stop_reason = event.stop_reason
+            result.refusal = event.refusal
         elif event.type == "tool_use" and event.tool_use:
             result.tool_calls.append(event.tool_use)
         elif event.type == "usage" and event.usage:
