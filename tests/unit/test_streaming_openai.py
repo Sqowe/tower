@@ -2004,3 +2004,195 @@ class TestFormatStreamErrorChunk:
         error.status_code = "oops"
         
         assert self._parse(format_stream_error_chunk(error))["error"]["code"] == 500
+
+
+# ==================================================================================================
+# Tests for dropping tool calls whose arguments were cut off upstream
+# ==================================================================================================
+
+class TestStreamingOpenaiTruncatedToolCalls:
+    """Tests for replacing a truncated tool call with a notice."""
+
+    @staticmethod
+    def _call(call_id: str, name: str, truncated: bool) -> dict:
+        """
+        Builds a tool call as the parser hands it over.
+
+        Args:
+            call_id: Tool call id
+            name: Tool name
+            truncated: Whether the parser detected cut-off arguments
+
+        Returns:
+            Tool call dictionary
+        """
+        call = {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps({"id": call_id})},
+        }
+        if truncated:
+            call["_truncation_detected"] = True
+            call["_truncation_info"] = {"size_bytes": 10, "reason": "missing closing brace"}
+        return call
+
+    @staticmethod
+    def _stream_of(*calls: dict, text: str = "Writing the file."):
+        """
+        Builds a stand-in for parse_kiro_stream.
+
+        Args:
+            calls: Tool calls the stream ends with
+            text: Text before them, may be empty
+
+        Returns:
+            Async generator function
+        """
+        async def stream(*args, **kwargs):
+            if text:
+                yield KiroEvent(type="content", content=text)
+            for call in calls:
+                yield KiroEvent(type="tool_use", tool_use=call)
+            yield KiroEvent(type="usage", usage=1)
+        return stream
+
+    async def _run(self, stream, http_client, response, cache, auth) -> tuple:
+        """
+        Streams to OpenAI format and splits what the client receives.
+
+        Args:
+            stream: Replacement for parse_kiro_stream
+            http_client: Mocked HTTP client
+            response: Mocked response
+            cache: Mocked model cache
+            auth: Mocked auth manager
+
+        Returns:
+            (text, tool calls, finish reason)
+        """
+        text, calls, finish = "", [], None
+        with patch("kiro.streaming_openai.parse_kiro_stream", stream):
+            async for chunk in stream_kiro_to_openai(http_client, response, "claude-sonnet-4", cache, auth):
+                if not chunk.startswith("data: {"):
+                    continue
+                for choice in json.loads(chunk[len("data: "):]).get("choices", []):
+                    text += choice["delta"].get("content") or ""
+                    calls += choice["delta"].get("tool_calls") or []
+                    finish = choice.get("finish_reason") or finish
+        return text, calls, finish
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", ["Writing the file.", ""])
+    async def test_truncated_call_is_replaced_by_a_notice(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager, text
+    ):
+        """
+        What it does: Ends the stream with a truncated tool call, with and without text before it.
+        Goal: Ensure the call is not forwarded and the reason is given.
+        """
+        print("Setup: One truncated call...")
+        stream = self._stream_of(self._call("call_1", "write_file", True), text=text)
+
+        print("Action: Streaming to OpenAI format...")
+        received, calls, finish = await self._run(
+            stream, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+        )
+
+        print(f"Received text={received!r}, calls={calls}, finish={finish}")
+        assert calls == []
+        assert received.startswith(text)
+        assert "[API Limitation]" in received
+        assert "`write_file`" in received
+        assert finish != "tool_calls"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("truncated_first", [True, False])
+    async def test_sound_call_beside_a_truncated_one_is_forwarded(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager, truncated_first
+    ):
+        """
+        What it does: Mixes a sound and a truncated call in both orders.
+        Goal: Ensure only the truncated one is dropped and indexes start at zero.
+        """
+        print("Setup: A sound and a truncated call...")
+        pair = [self._call("bad", "write_file", True), self._call("good", "read_file", False)]
+        stream = self._stream_of(*(pair if truncated_first else pair[::-1]))
+
+        print("Action: Streaming to OpenAI format...")
+        received, calls, finish = await self._run(
+            stream, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+        )
+
+        print(f"Received calls={calls}, finish={finish}")
+        assert [(call["index"], call["id"]) for call in calls] == [(0, "good")]
+        assert "`write_file`" in received
+        assert "read_file" not in received
+        assert finish == "tool_calls"
+
+    @pytest.mark.asyncio
+    async def test_several_truncated_calls_give_one_notice(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Truncates three calls of two tools.
+        Goal: Ensure one notice names each tool once, sorted.
+        """
+        print("Setup: Three truncated calls...")
+        stream = self._stream_of(
+            self._call("1", "write_file", True),
+            self._call("2", "edit_file", True),
+            self._call("3", "write_file", True),
+        )
+
+        print("Action: Streaming to OpenAI format...")
+        received, calls, _ = await self._run(
+            stream, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+        )
+
+        print(f"Received text={received!r}")
+        assert calls == []
+        assert received.count("[API Limitation]") == 1
+        assert "`edit_file, write_file`" in received
+
+    @pytest.mark.asyncio
+    async def test_sound_calls_get_no_notice(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Streams only sound calls.
+        Goal: Ensure the response is left as it was.
+        """
+        print("Setup: Two sound calls...")
+        stream = self._stream_of(self._call("1", "read_file", False), self._call("2", "list_dir", False))
+
+        print("Action: Streaming to OpenAI format...")
+        received, calls, finish = await self._run(
+            stream, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+        )
+
+        print(f"Received text={received!r}, calls={calls}")
+        assert received == "Writing the file."
+        assert [call["id"] for call in calls] == ["1", "2"]
+        assert finish == "tool_calls"
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_response_gets_the_same_result(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Collects a whole response that had a truncated call.
+        Goal: Ensure the non-streaming path drops the call and carries the notice.
+        """
+        print("Setup: One truncated call, non-streaming...")
+        stream = self._stream_of(self._call("call_1", "write_file", True))
+
+        print("Action: Collecting the response...")
+        with patch("kiro.streaming_openai.parse_kiro_stream", stream):
+            result = await collect_stream_response(
+                mock_http_client, mock_response, "claude-sonnet-4", mock_model_cache, mock_auth_manager
+            )
+
+        message = result["choices"][0]["message"]
+        print(f"Received message={message}")
+        assert not message.get("tool_calls")
+        assert "[API Limitation]" in message["content"]

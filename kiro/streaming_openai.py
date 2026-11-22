@@ -336,6 +336,39 @@ async def stream_kiro_to_openai_internal(
                 f"{'Model will be notified automatically about truncation.' if TRUNCATION_RECOVERY else 'Set TRUNCATION_RECOVERY=true in .env to auto-notify model about truncation.'}"
             )
         
+        # A tool call whose arguments were cut off upstream can never execute: the
+        # client rejects it on schema validation, and the model — seeing only a schema
+        # error, with no hint that anything was truncated — repeats the identical call.
+        # Drop it and explain what happened in this same turn, so the model can adapt
+        # immediately instead of waiting for the next-request recovery notice.
+        truncated_calls = [tc for tc in all_tool_calls if tc.get('_truncation_detected')]
+        if truncated_calls:
+            all_tool_calls = [tc for tc in all_tool_calls if not tc.get('_truncation_detected')]
+            names = ", ".join(sorted({tc['function']['name'] for tc in truncated_calls}))
+            notice = (
+                f"\n\n[API Limitation] The upstream API cut off the arguments of the "
+                f"`{names}` call before they were transmitted, so the call was not "
+                f"forwarded. Repeating it unchanged will be cut off again — write the "
+                f"file in smaller parts, or use an editing tool instead."
+            )
+            full_content += notice
+            notice_chunk = {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created_time,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": notice},
+                    "finish_reason": None
+                }]
+            }
+            yield f"data: {json.dumps(notice_chunk, ensure_ascii=False)}\n\n"
+            logger.warning(
+                f"Dropped {len(truncated_calls)} truncated tool call(s) ({names}) instead of "
+                f"forwarding unusable arguments; model notified within the same turn."
+            )
+
         # Kiro declined the request: say so explicitly. Without this the client would get
         # an empty answer that looks like a normal completion.
         if refusal is not None:
