@@ -9,6 +9,7 @@ import asyncio
 import json
 import pytest
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 import httpx
 
@@ -4251,3 +4252,208 @@ class TestAPIRegionPriorityHierarchy:
         print(f"Result: api_host={manager5._api_host}")
         assert "ap-south-1" in manager5._api_host
 
+
+
+# =============================================================================
+# Tests for reloading the credentials file after a rejected refresh token
+# =============================================================================
+
+class TestKiroAuthManagerCredsFileReloadOnRejectedToken:
+    """Tests for the reload-and-retry path of _refresh_token_aws_sso_oidc()."""
+
+    @staticmethod
+    def _rejection(status_code: int) -> httpx.HTTPStatusError:
+        """
+        Builds the error the OIDC endpoint call raises.
+
+        Args:
+            status_code: HTTP status of the response
+
+        Returns:
+            HTTPStatusError with that status
+        """
+        request = httpx.Request("POST", "https://oidc.us-east-1.amazonaws.com/token")
+        response = httpx.Response(status_code, request=request)
+        return httpx.HTTPStatusError("rejected", request=request, response=response)
+
+    @staticmethod
+    def _recording_refresh(manager: KiroAuthManager, outcomes: list, tried: list):
+        """
+        Builds a stand-in for the endpoint call that records the token it was tried with.
+
+        Args:
+            manager: Manager under test
+            outcomes: One exception or None per expected call
+            tried: List that receives the refresh token of each call
+
+        Returns:
+            Async function to patch over _do_aws_sso_oidc_refresh
+        """
+        async def refresh() -> None:
+            tried.append(manager._refresh_token)
+            outcome = outcomes[len(tried) - 1]
+            if outcome is not None:
+                raise outcome
+        return refresh
+
+    @staticmethod
+    def _rotate_on_disk(path: str, token: str) -> None:
+        """
+        Writes another refresh token into the credentials file, as another client would.
+
+        Args:
+            path: Credentials file
+            token: New refresh token
+        """
+        with open(path, "r", encoding="utf-8") as file:
+            data = json.load(file)
+        data["refreshToken"] = token
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump(data, file)
+
+    @pytest.mark.asyncio
+    async def test_retries_with_the_token_another_client_wrote(self, temp_aws_sso_creds_file):
+        """
+        What it does: Rejects the token in memory after the file received a new one.
+        Purpose: Ensure the file is reread and the retry uses the new token.
+        """
+        print("Setup: Manager from a file whose token is then rotated on disk...")
+        manager = KiroAuthManager(creds_file=temp_aws_sso_creds_file)
+        self._rotate_on_disk(temp_aws_sso_creds_file, "rotated_token")
+        tried = []
+        refresh = self._recording_refresh(manager, [self._rejection(400), None], tried)
+
+        print("Action: Refreshing...")
+        with patch.object(manager, "_do_aws_sso_oidc_refresh", refresh):
+            await manager._refresh_token_aws_sso_oidc()
+
+        print(f"Verification: tokens tried: {tried}")
+        assert tried == ["aws_sso_refresh_token", "rotated_token"]
+
+    @pytest.mark.asyncio
+    async def test_does_not_retry_the_token_that_was_just_rejected(self, temp_aws_sso_creds_file):
+        """
+        What it does: Rejects a token that is also the one on disk.
+        Purpose: Ensure the error propagates without a useless second request.
+        """
+        print("Setup: File still holds the rejected token...")
+        manager = KiroAuthManager(creds_file=temp_aws_sso_creds_file)
+        tried = []
+        refresh = self._recording_refresh(manager, [self._rejection(400)], tried)
+
+        print("Action: Refreshing...")
+        with patch.object(manager, "_do_aws_sso_oidc_refresh", refresh):
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                await manager._refresh_token_aws_sso_oidc()
+
+        print(f"Verification: tokens tried: {tried}")
+        assert exc_info.value.response.status_code == 400
+        assert tried == ["aws_sso_refresh_token"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("content", [None, "", "{not json", "[]", "{}", '{"refreshToken": "cut'])
+    async def test_unusable_file_propagates_the_rejection(self, temp_aws_sso_creds_file, content):
+        """
+        What it does: Removes or corrupts the file before the rejection.
+        Purpose: Ensure an unreadable file gives the original error, not a retry.
+        """
+        print(f"Setup: File content becomes {content!r}...")
+        manager = KiroAuthManager(creds_file=temp_aws_sso_creds_file)
+        path = Path(temp_aws_sso_creds_file)
+        if content is None:
+            path.unlink()
+        else:
+            path.write_text(content, encoding="utf-8")
+        tried = []
+        refresh = self._recording_refresh(manager, [self._rejection(400)], tried)
+
+        print("Action: Refreshing...")
+        with patch.object(manager, "_do_aws_sso_oidc_refresh", refresh):
+            with pytest.raises(httpx.HTTPStatusError):
+                await manager._refresh_token_aws_sso_oidc()
+
+        print(f"Verification: tokens tried: {tried}")
+        assert tried == ["aws_sso_refresh_token"]
+
+    @pytest.mark.asyncio
+    async def test_second_rejection_is_not_retried_again(self, temp_aws_sso_creds_file):
+        """
+        What it does: Rejects the rotated token as well.
+        Purpose: Ensure there is one retry and no loop.
+        """
+        print("Setup: Both tokens are rejected...")
+        manager = KiroAuthManager(creds_file=temp_aws_sso_creds_file)
+        self._rotate_on_disk(temp_aws_sso_creds_file, "rotated_token")
+        tried = []
+        refresh = self._recording_refresh(manager, [self._rejection(400), self._rejection(400)], tried)
+
+        print("Action: Refreshing...")
+        with patch.object(manager, "_do_aws_sso_oidc_refresh", refresh):
+            with pytest.raises(httpx.HTTPStatusError):
+                await manager._refresh_token_aws_sso_oidc()
+
+        print(f"Verification: tokens tried: {tried}")
+        assert len(tried) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", [401, 403, 429, 500, 503])
+    async def test_other_statuses_do_not_reload(self, temp_aws_sso_creds_file, status_code):
+        """
+        What it does: Fails the refresh with a status other than 400.
+        Purpose: Ensure only a rejected token causes a reload.
+        """
+        print(f"Setup: Endpoint answers {status_code}...")
+        manager = KiroAuthManager(creds_file=temp_aws_sso_creds_file)
+        self._rotate_on_disk(temp_aws_sso_creds_file, "rotated_token")
+        tried = []
+        refresh = self._recording_refresh(manager, [self._rejection(status_code)], tried)
+
+        print("Action: Refreshing...")
+        with patch.object(manager, "_do_aws_sso_oidc_refresh", refresh):
+            with pytest.raises(httpx.HTTPStatusError):
+                await manager._refresh_token_aws_sso_oidc()
+
+        print(f"Verification: tokens tried: {tried}")
+        assert tried == ["aws_sso_refresh_token"]
+        assert manager._refresh_token == "aws_sso_refresh_token"
+
+    @pytest.mark.asyncio
+    async def test_sqlite_is_reloaded_instead_of_the_file(self, temp_sqlite_db, temp_aws_sso_creds_file):
+        """
+        What it does: Configures both stores and rejects the token.
+        Purpose: Ensure SQLite keeps priority over the file.
+        """
+        print("Setup: Manager with both stores...")
+        manager = KiroAuthManager(sqlite_db=temp_sqlite_db, creds_file=temp_aws_sso_creds_file)
+        refresh = self._recording_refresh(manager, [self._rejection(400), None], [])
+
+        print("Action: Refreshing...")
+        with patch.object(manager, "_do_aws_sso_oidc_refresh", refresh):
+            with patch.object(manager, "_load_credentials_from_sqlite") as from_sqlite:
+                with patch.object(manager, "_load_credentials_from_file") as from_file:
+                    await manager._refresh_token_aws_sso_oidc()
+
+        print("Verification: only SQLite was reread...")
+        from_sqlite.assert_called_once_with(temp_sqlite_db)
+        from_file.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_without_any_store_the_rejection_propagates(self):
+        """
+        What it does: Rejects a token given directly, with nothing to reread.
+        Purpose: Ensure no reload is attempted.
+        """
+        print("Setup: Manager without a store...")
+        manager = KiroAuthManager(refresh_token="only", client_id="id", client_secret="secret")
+        manager._creds_file = None
+        manager._sqlite_db = None
+        tried = []
+        refresh = self._recording_refresh(manager, [self._rejection(400)], tried)
+
+        print("Action: Refreshing...")
+        with patch.object(manager, "_do_aws_sso_oidc_refresh", refresh):
+            with pytest.raises(httpx.HTTPStatusError):
+                await manager._refresh_token_aws_sso_oidc()
+
+        print(f"Verification: tokens tried: {tried}")
+        assert tried == ["only"]

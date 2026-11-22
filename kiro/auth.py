@@ -747,12 +747,20 @@ class KiroAuthManager:
         Used by kiro-cli which authenticates via AWS IAM Identity Center.
         
         Strategy: Try with current in-memory token first. If it fails with 400
-        (invalid_request - token was invalidated by kiro-cli re-login), reload
-        credentials from SQLite and retry once.
-        
+        (invalid_request / invalid_grant - token was invalidated by kiro-cli
+        re-login, or rotated by another client such as Kiro Desktop), reload
+        credentials from whichever store we were configured with - SQLite or the
+        JSON credentials file - and retry once.
+
+        Reloading matters because IAM Identity Center refresh tokens are single
+        use: every successful refresh issues a new one and voids the previous.
+        Whichever process refreshes first leaves every other holder with a token
+        the endpoint no longer recognises. The current one is already on disk, so
+        rereading is enough - no restart, no re-login.
+
         This approach handles both scenarios:
         1. Container successfully refreshed token (uses in-memory token)
-        2. kiro-cli re-login invalidated token (reloads from SQLite on failure)
+        2. Another client invalidated the token (reloads from disk on failure)
         
         Endpoint: https://oidc.{region}.amazonaws.com/token
         Method: POST
@@ -770,6 +778,22 @@ class KiroAuthManager:
             if e.response.status_code == 400 and self._sqlite_db:
                 logger.warning("Token refresh failed with 400, reloading credentials from SQLite and retrying...")
                 self._load_credentials_from_sqlite(self._sqlite_db)
+                await self._do_aws_sso_oidc_refresh()
+            elif e.response.status_code == 400 and self._creds_file:
+                rejected_token = self._refresh_token
+                logger.warning(
+                    f"Token refresh failed with 400, reloading credentials from "
+                    f"{self._creds_file} and retrying..."
+                )
+                self._load_credentials_from_file(self._creds_file)
+                if self._refresh_token == rejected_token:
+                    # Disk holds the same token the endpoint just rejected, so a
+                    # retry would fail identically. Nothing here can recover it.
+                    logger.error(
+                        f"Credentials file {self._creds_file} still holds the refresh token that "
+                        f"was just rejected - sign in again in Kiro to issue a new one."
+                    )
+                    raise
                 await self._do_aws_sso_oidc_refresh()
             else:
                 raise
