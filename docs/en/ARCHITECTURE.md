@@ -321,7 +321,9 @@ External model names are converted to internal Kiro IDs:
 Advanced AWS SSE format parser with support for:
 
 - **Bracket counting** — correct parsing of nested JSON objects
-- **Content deduplication** — filtering of duplicate events
+- **Exact deltas** — every delta is passed on, a repeated one included, and a character
+  split between two frames is joined. A join is logged at INFO; U+FFFD that came from Kiro
+  and bytes that could not be joined are logged at WARNING
 - **Tool calls** — parsing of structured and bracket-style tool calls
 - **Escape sequences** — decoding of `\n` and others
 

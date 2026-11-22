@@ -92,7 +92,7 @@ tests/
 │   ├── test_models_anthropic.py    # Anthropic Pydantic models tests (all content blocks, tools, streaming, server-side tools)
 │   ├── test_models_openai.py       # OpenAI Pydantic models tests (messages, tools, responses, streaming)
 │   ├── test_network_errors.py      # Network error handling tests
-│   ├── test_parsers.py             # AwsEventStreamParser tests (frame reading, reasoning/stop/failure frames, a recorded Kiro response, JSON truncation diagnostics)
+│   ├── test_parsers.py             # AwsEventStreamParser tests (frame reading, repeated deltas, split characters, reasoning/stop/failure frames, a recorded Kiro response, JSON truncation diagnostics)
 │   ├── test_reasoning.py           # Native reasoning tests (client settings → Kiro, native vs fake choice, learning from Kiro's rejections, resend)
 │   ├── test_routes_anthropic.py    # Anthropic API endpoint tests (/v1/messages, truncation recovery, WebSearch, Account System failover)
 │   ├── test_routes_openai.py       # OpenAI API endpoint tests (/v1/chat/completions, truncation recovery, WebSearch, Account System failover)
@@ -106,7 +106,7 @@ tests/
 │   └── test_vpn_proxy.py           # VPN/Proxy configuration tests (environment variables, URL normalization, NO_PROXY)
 ├── integration/                     # Integration tests for full flow
 │   ├── test_account_system_flow.py # Account System integration tests (full failover, sticky behavior, Circuit Breaker, state persistence)
-│   └── test_full_flow.py           # End-to-end tests
+│   └── test_full_flow.py           # End-to-end tests (including text integrity through both APIs, streaming and not)
 └── README.md                        # This file
 ```
 

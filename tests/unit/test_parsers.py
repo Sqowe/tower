@@ -9,6 +9,7 @@ import base64
 import json
 import struct
 import zlib
+from unittest.mock import patch
 
 import pytest
 
@@ -416,9 +417,6 @@ class TestAwsEventStreamParserInitialization:
         print("Check: Buffer is empty...")
         assert parser.buffer == ""
         
-        print("Check: last_content is None...")
-        assert parser.last_content is None
-        
         print("Check: current_tool_call is None...")
         assert parser.current_tool_call is None
         
@@ -461,10 +459,10 @@ class TestAwsEventStreamParserFeed:
         assert events[0]["data"] == "First"
         assert events[1]["data"] == "Second"
     
-    def test_deduplicates_repeated_content(self, aws_event_parser):
+    def test_keeps_repeated_content(self, aws_event_parser):
         """
-        What it does: Tests deduplication of repeated content.
-        Goal: Ensure identical content is not duplicated.
+        What it does: Feeds two content events with the same text.
+        Goal: Ensure both arrive: each is a delta, and a model may repeat itself.
         """
         print("Setup: Chunks with repeated content...")
         
@@ -476,8 +474,8 @@ class TestAwsEventStreamParserFeed:
         
         print(f"First result: {events1}")
         print(f"Second result: {events2}")
-        assert len(events1) == 1
-        assert len(events2) == 0  # Duplicate filtered out
+        assert events1 == [{"type": "content", "data": "Same"}]
+        assert events2 == [{"type": "content", "data": "Same"}]
     
     def test_parses_usage_event(self, aws_event_parser):
         """
@@ -677,7 +675,6 @@ class TestAwsEventStreamParserReset:
         
         print("Check: All data cleared...")
         assert aws_event_parser.buffer == ""
-        assert aws_event_parser.last_content is None
         assert aws_event_parser.current_tool_call is None
         assert aws_event_parser.tool_calls == []
 
@@ -1871,3 +1868,473 @@ class TestAwsEventStreamParserRealKiroResponse:
         rebuilt = create_kiro_event_frame("metadataEvent", payload)
         
         assert rebuilt == real_frame
+
+
+def every_split(raw: bytes) -> list:
+    """
+    Lists every way to cut bytes into adjacent non-empty pieces, at least two of them.
+
+    Args:
+        raw: Bytes of one character
+
+    Returns:
+        List of piece lists
+    """
+    splits = []
+    for mask in range(1, 2 ** (len(raw) - 1)):
+        cuts = [0] + [i for i in range(1, len(raw)) if mask >> (i - 1) & 1] + [len(raw)]
+        splits.append([raw[a:b] for a, b in zip(cuts, cuts[1:])])
+    return splits
+
+
+SPLIT_CASES = [
+    pytest.param(character, pieces, id=f"U+{ord(character):04X}-{'+'.join(str(len(p)) for p in pieces)}")
+    for character in ("з", "é", "—", "…", "中", "🙂", "\ufffd")
+    for pieces in every_split(character.encode("utf-8"))
+]
+
+
+def raw_delta_frames(kind: str, pieces: list) -> list:
+    """
+    Builds frames whose deltas hold raw bytes, as when a character is split between them.
+
+    Args:
+        kind: "content", "reasoning" or "tool"
+        pieces: JSON-safe bytes of each delta
+
+    Returns:
+        List of frames
+    """
+    if kind == "content":
+        return [create_kiro_event_frame("assistantResponseEvent", b'{"content":"' + p + b'"}') for p in pieces]
+    if kind == "reasoning":
+        return [create_kiro_event_frame("reasoningContentEvent", b'{"text":"' + p + b'"}') for p in pieces]
+    parts = [b'{\\"text\\":\\"'] + list(pieces) + [b'\\"}']
+    return (
+        [create_kiro_event_frame("toolUseEvent", {"name": "write", "toolUseId": "t1"})]
+        + [
+            create_kiro_event_frame(
+                "toolUseEvent", b'{"input":"' + p + b'","name":"write","toolUseId":"t1"}'
+            )
+            for p in parts
+        ]
+        + [create_kiro_event_frame("toolUseEvent", {"name": "write", "stop": True, "toolUseId": "t1"})]
+    )
+
+
+def received_text(parser: AwsEventStreamParser, kind: str, events: list) -> str:
+    """
+    Returns what the client would get of one kind of delta.
+
+    Args:
+        parser: Parser that was fed
+        kind: "content", "reasoning" or "tool"
+        events: Events it returned, those of finish() included
+
+    Returns:
+        The joined text
+    """
+    if kind == "tool":
+        [call] = parser.get_tool_calls()
+        return json.loads(call["function"]["arguments"])["text"]
+    return "".join(event["data"] for event in events if event["type"] == kind)
+
+
+class TestAwsEventStreamParserRepeatedDeltas:
+    """Tests that a delta equal to the previous one is never dropped."""
+
+    @pytest.mark.parametrize("deltas", [
+        ["page 1", "0", "0"],
+        ["No,", " no,", " no,", " no."],
+        ["\n", "\n", "\n"],
+        [" ", " "],
+        ["нет,", " нет,", " нет,"],
+        ["===PARAGRAPH 1", "1", "1", "==="],
+        ["🙂", "🙂"],
+        [".", ".", "."],
+    ])
+    def test_framed_repeats_all_arrive(self, deltas):
+        """
+        What it does: Sends equal neighbouring deltas in frames.
+        Goal: Ensure the text is exactly what was sent.
+        """
+        print(f"Setup: Deltas {deltas}...")
+        parser = AwsEventStreamParser()
+
+        print("Action: Feeding the frames...")
+        events = feed_all(parser, [create_kiro_content_frame(delta) for delta in deltas])
+
+        print(f"Result: {events}")
+        assert [event["data"] for event in events] == deltas
+
+    def test_repeats_in_one_network_chunk_all_arrive(self):
+        """
+        What it does: Sends equal deltas glued into one chunk.
+        Goal: Ensure none is dropped when frames arrive together.
+        """
+        print("Setup: Three equal frames in one chunk...")
+        parser = AwsEventStreamParser()
+
+        print("Action: Feeding the chunk...")
+        events = parser.feed(create_kiro_content_frame("0") * 3)
+
+        print(f"Result: {events}")
+        assert [event["data"] for event in events] == ["0", "0", "0"]
+
+    def test_unframed_repeats_in_one_chunk_all_arrive(self):
+        """
+        What it does: Sends equal unframed events in one chunk.
+        Goal: Ensure the fallback scanner keeps repeats as well.
+        """
+        print("Setup: Three equal unframed events...")
+        parser = AwsEventStreamParser()
+
+        print("Action: Feeding the chunk...")
+        events = parser.feed(b'{"content":"0"}' * 3)
+
+        print(f"Result: {events}")
+        assert [event["data"] for event in events] == ["0", "0", "0"]
+
+
+class TestAwsEventStreamParserSplitCharacters:
+    """Tests for characters whose bytes are split between deltas or network chunks."""
+
+    @pytest.mark.parametrize("kind", ["content", "reasoning", "tool"])
+    @pytest.mark.parametrize("character, pieces", SPLIT_CASES)
+    def test_split_between_frames_is_joined(self, kind, character, pieces):
+        """
+        What it does: Splits one character between frames in every possible way.
+        Goal: Ensure the client gets the character.
+        """
+        print(f"Setup: {character!r} split as {pieces}...")
+        parser = AwsEventStreamParser()
+        deltas = [b"before " + pieces[0], *pieces[1:-1], pieces[-1] + b" after"]
+
+        print("Action: Feeding the frames...")
+        events = feed_all(parser, raw_delta_frames(kind, deltas)) + parser.finish()
+
+        print(f"Result: {events}")
+        assert received_text(parser, kind, events) == f"before {character} after"
+
+    @pytest.mark.parametrize("kind", ["content", "reasoning", "tool"])
+    @pytest.mark.parametrize("size", [1, 2, 3, 7])
+    def test_split_survives_any_network_chunking(self, kind, size):
+        """
+        What it does: Combines a character split between frames with cuts of the stream itself.
+        Goal: Ensure both kinds of split can happen at once.
+        """
+        print(f"Setup: Stream cut every {size} bytes...")
+        parser = AwsEventStreamParser()
+        letter = "з".encode("utf-8")
+        raw = b"".join(raw_delta_frames(kind, [b"a" + letter[:1], letter[1:] + b"b"]))
+
+        print("Action: Feeding the pieces...")
+        events = feed_all(parser, [raw[i:i + size] for i in range(0, len(raw), size)]) + parser.finish()
+
+        print(f"Result: {events}")
+        assert received_text(parser, kind, events) == "aзb"
+
+    @pytest.mark.parametrize("cut", range(1, len('{"content":"з—🙂"}'.encode("utf-8"))))
+    def test_unframed_cut_at_any_byte_keeps_every_character(self, cut):
+        """
+        What it does: Cuts unframed input at every byte.
+        Goal: Ensure the fallback scanner never drops the bytes of a character.
+        """
+        print(f"Setup: Cut at byte {cut}...")
+        parser = AwsEventStreamParser()
+        raw = '{"content":"з—🙂"}'.encode("utf-8")
+
+        print("Action: Feeding both halves...")
+        events = feed_all(parser, [raw[:cut], raw[cut:]]) + parser.finish()
+
+        print(f"Result: {events}")
+        assert received_text(parser, "content", events) == "з—🙂"
+
+    def test_split_between_unframed_events_is_joined(self):
+        """
+        What it does: Splits a character between two unframed events.
+        Goal: Ensure the fallback scanner joins it too.
+        """
+        print("Setup: A letter in two events...")
+        parser = AwsEventStreamParser()
+        letter = "з".encode("utf-8")
+
+        print("Action: Feeding the events...")
+        events = feed_all(parser, [
+            b'{"content":"a' + letter[:1] + b'"}',
+            b'{"content":"' + letter[1:] + b'b"}',
+        ])
+
+        print(f"Result: {events}")
+        assert received_text(parser, "content", events) == "aзb"
+
+    def test_empty_delta_between_the_halves_does_not_break_the_join(self):
+        """
+        What it does: Puts an empty delta between the two halves.
+        Goal: Ensure the first half keeps waiting.
+        """
+        print("Setup: Half, nothing, half...")
+        parser = AwsEventStreamParser()
+        letter = "з".encode("utf-8")
+
+        print("Action: Feeding the frames...")
+        events = feed_all(parser, raw_delta_frames("content", [letter[:1], b"", letter[1:]]))
+
+        print(f"Result: {events}")
+        assert received_text(parser, "content", events) == "з"
+
+    def test_kinds_do_not_take_each_others_bytes(self):
+        """
+        What it does: Interleaves split characters in content and in reasoning.
+        Goal: Ensure each kind is joined only with itself.
+        """
+        print("Setup: Two interleaved split letters...")
+        parser = AwsEventStreamParser()
+        ze, dash = "з".encode("utf-8"), "—".encode("utf-8")
+        content = raw_delta_frames("content", [ze[:1], ze[1:]])
+        reasoning = raw_delta_frames("reasoning", [dash[:2], dash[2:]])
+
+        print("Action: Feeding them alternately...")
+        events = feed_all(parser, [content[0], reasoning[0], content[1], reasoning[1]])
+
+        print(f"Result: {events}")
+        assert received_text(parser, "content", events) == "з"
+        assert received_text(parser, "reasoning", events) == "—"
+
+    def test_half_a_character_is_not_carried_into_the_next_tool_call(self):
+        """
+        What it does: Ends one tool call in the middle of a character and starts another.
+        Goal: Ensure the second call is untouched and the first shows the loss.
+        """
+        print("Setup: A cut call, then a sound one...")
+        parser = AwsEventStreamParser()
+        cut = raw_delta_frames("tool", [b"a" + "з".encode("utf-8")[:1]])
+        sound = create_kiro_tool_frames("read", "t2", '{"path":"b"}')
+
+        print("Action: Feeding both...")
+        feed_all(parser, cut + [sound])
+        calls = {call["id"]: json.loads(call["function"]["arguments"]) for call in parser.get_tool_calls()}
+
+        print(f"Result: {calls}")
+        assert calls == {"t1": {"text": "a\ufffd"}, "t2": {"path": "b"}}
+
+
+class TestAwsEventStreamParserBrokenBytes:
+    """Tests for bytes that can't be put together: they must show, and must never crash a client."""
+
+    @pytest.mark.parametrize("kind", ["content", "reasoning"])
+    def test_character_cut_at_the_end_is_shown_by_finish(self, kind):
+        """
+        What it does: Ends the stream in the middle of a character.
+        Goal: Ensure the loss is visible instead of silent.
+        """
+        print("Setup: A stream that ends on half a letter...")
+        parser = AwsEventStreamParser()
+        events = feed_all(parser, raw_delta_frames(kind, [b"end" + "з".encode("utf-8")[:1]]))
+
+        print("Action: Finishing...")
+        tail = parser.finish()
+
+        print(f"Result: {events} + {tail}")
+        assert received_text(parser, kind, events + tail) == "end\ufffd"
+        assert parser.finish() == []
+
+    def test_finish_of_a_sound_stream_adds_nothing(self):
+        """
+        What it does: Finishes a stream with nothing pending.
+        Goal: Ensure no extra event appears.
+        """
+        print("Setup: A sound stream...")
+        parser = AwsEventStreamParser()
+        feed_all(parser, [create_kiro_content_frame("text")])
+
+        print("Action: Finishing...")
+        assert parser.finish() == []
+
+    @pytest.mark.parametrize("pieces, expected", [
+        ([b"a\xffb"], "a\ufffdb"),
+        ([b"a\x80b"], "a\ufffdb"),
+        ([b"a\xd0", b"b"], "a\ufffdb"),
+        ([b"a\xe2\x80", b"b"], "a\ufffdb"),
+    ])
+    def test_invalid_bytes_become_replacement_characters(self, pieces, expected):
+        """
+        What it does: Sends bytes that are not UTF-8 even when joined.
+        Goal: Ensure the damage is visible and the text around it intact.
+        """
+        print(f"Setup: Pieces {pieces}...")
+        parser = AwsEventStreamParser()
+
+        print("Action: Feeding the frames...")
+        events = feed_all(parser, raw_delta_frames("content", pieces)) + parser.finish()
+
+        print(f"Result: {events}")
+        assert received_text(parser, "content", events) == expected
+
+    @pytest.mark.parametrize("escaped", [b"\\ud83d", b"\\ude42", b"\\udfff"])
+    def test_lone_surrogate_can_be_encoded_for_the_client(self, escaped):
+        """
+        What it does: Sends a JSON escape of half a surrogate pair.
+        Goal: Ensure the text can still be encoded as UTF-8.
+        """
+        print(f"Setup: Escape {escaped}...")
+        parser = AwsEventStreamParser()
+
+        print("Action: Feeding the frame...")
+        events = feed_all(parser, raw_delta_frames("content", [b"a" + escaped + b"b"]))
+
+        print(f"Result: {events}")
+        received_text(parser, "content", events).encode("utf-8")
+        assert received_text(parser, "content", events) == "a\ufffdb"
+
+    @pytest.mark.parametrize("event_type, message_type, payload", [
+        ("ThrottlingException", "exception", b'{"message":"slow \xd0 down"}'),
+        ("metadataEvent", "event", b'{"stopReason":"END\xd0"}'),
+        ("metadataEvent", "event", b'{"stopDetails":{"refusal":{"category":"X","explanation":"no\xd0"}}}'),
+        ("reasoningContentEvent", "event", b'{"signature":"SIG\xd0"}'),
+    ])
+    def test_fields_that_are_not_deltas_stay_encodable(self, event_type, message_type, payload):
+        """
+        What it does: Puts an invalid byte into events that carry whole values.
+        Goal: Ensure nothing unencodable reaches the adapters.
+        """
+        print(f"Setup: {event_type} with a broken byte...")
+        parser = AwsEventStreamParser()
+
+        print("Action: Feeding the frame...")
+        events = parser.feed(create_kiro_event_frame(event_type, payload, message_type))
+
+        print(f"Result: {events}")
+        assert events
+        assert "\ufffd" in json.dumps(events, ensure_ascii=False).encode("utf-8").decode("utf-8")
+
+    @pytest.mark.parametrize("payload", [
+        b'{"name":"wr\xd0","toolUseId":"t1","stop":true}',
+        b'{"name":"write","toolUseId":"t\xd0","stop":true}',
+        b'{"name":"write","toolUseId":"t1","input":{"text":"a\xd0"},"stop":true}',
+    ])
+    def test_tool_fields_stay_encodable(self, payload):
+        """
+        What it does: Puts an invalid byte into a tool name, id and whole-object input.
+        Goal: Ensure the tool call can be sent to the client.
+        """
+        print("Setup: A tool event with a broken byte...")
+        parser = AwsEventStreamParser()
+        parser.feed(create_kiro_event_frame("toolUseEvent", payload))
+
+        print("Action: Reading the tool calls...")
+        [call] = parser.get_tool_calls()
+        arguments = json.loads(call["function"]["arguments"])
+
+        print(f"Result: {call}")
+        sent = json.dumps([call["id"], call["function"]["name"], arguments], ensure_ascii=False)
+        assert "\ufffd" in sent.encode("utf-8").decode("utf-8")
+
+    @pytest.mark.parametrize("framed", [True, False])
+    def test_broken_json_with_a_broken_byte_is_logged_without_failing(self, framed):
+        """
+        What it does: Sends JSON that can't be parsed and holds an invalid byte.
+        Goal: Ensure it is skipped and the log message can be encoded.
+        """
+        print("Setup: Broken JSON with a broken byte...")
+        parser = AwsEventStreamParser()
+        payload = b'{"content":"a\xd0" oops}'
+        chunk = create_kiro_event_frame("assistantResponseEvent", payload) if framed else payload
+
+        print("Action: Feeding it...")
+        with patch("kiro.parsers.logger") as log:
+            events = parser.feed(chunk)
+
+        print(f"Result: {events}")
+        assert events == []
+        for logged in log.warning.call_args_list:
+            logged.args[0].encode("utf-8")
+        assert log.warning.called
+
+    def test_reset_forgets_half_a_character(self):
+        """
+        What it does: Resets the parser in the middle of a character.
+        Goal: Ensure the next stream starts clean.
+        """
+        print("Setup: Half a letter, then reset...")
+        parser = AwsEventStreamParser()
+        feed_all(parser, raw_delta_frames("content", [b"a" + "з".encode("utf-8")[:1]]))
+        parser.reset()
+
+        print("Action: Feeding the next stream...")
+        events = feed_all(parser, [create_kiro_content_frame("next")]) + parser.finish()
+
+        print(f"Result: {events}")
+        assert received_text(parser, "content", events) == "next"
+
+    def test_reset_forgets_half_a_network_chunk(self):
+        """
+        What it does: Resets the parser while the fallback scanner holds part of a character.
+        Goal: Ensure those bytes don't leak into the next stream.
+        """
+        print("Setup: Half a letter in unframed input, then reset...")
+        parser = AwsEventStreamParser()
+        parser.feed(b'{"content":"' + "з".encode("utf-8")[:1])
+        parser.reset()
+
+        print("Action: Feeding the next stream...")
+        events = parser.feed(b'{"content":"next"}')
+
+        print(f"Result: {events}")
+        assert events == [{"type": "content", "data": "next"}]
+
+
+class TestAwsEventStreamParserDamageReporting:
+    """Tests that the log tells damage from upstream apart from a split the gateway joined."""
+
+    def test_replacement_character_from_kiro_is_reported_once(self):
+        """
+        What it does: Sends U+FFFD as valid text several times.
+        Goal: Ensure one warning per stream, without the text itself.
+        """
+        print("Setup: Three deltas with U+FFFD...")
+        parser = AwsEventStreamParser()
+
+        print("Action: Feeding them...")
+        with patch("kiro.parsers.logger") as log:
+            events = feed_all(parser, [create_kiro_content_frame("secret \ufffd")] * 3)
+
+        print(f"Result: {log.warning.call_args_list}")
+        assert len(events) == 3
+        log.warning.assert_called_once()
+        assert "U+FFFD" in log.warning.call_args.args[0]
+        assert "secret" not in log.warning.call_args.args[0]
+
+    def test_joined_character_is_reported_once_and_is_not_a_warning(self):
+        """
+        What it does: Splits two letters between frames.
+        Goal: Ensure the repair is logged at INFO, once per stream.
+        """
+        print("Setup: Two split letters...")
+        parser = AwsEventStreamParser()
+        letter = "з".encode("utf-8")
+        frames = raw_delta_frames("content", [letter[:1], letter[1:], letter[:1], letter[1:]])
+
+        print("Action: Feeding them...")
+        with patch("kiro.parsers.logger") as log:
+            feed_all(parser, frames)
+
+        print(f"Result: {log.info.call_args_list}")
+        log.info.assert_called_once()
+        log.warning.assert_not_called()
+
+    def test_unrecoverable_bytes_are_reported(self):
+        """
+        What it does: Ends the stream in the middle of a character.
+        Goal: Ensure the loss is logged as a warning.
+        """
+        print("Setup: Half a letter at the end...")
+        parser = AwsEventStreamParser()
+        feed_all(parser, raw_delta_frames("content", ["з".encode("utf-8")[:1]]))
+
+        print("Action: Finishing...")
+        with patch("kiro.parsers.logger") as log:
+            parser.finish()
+
+        print(f"Result: {log.warning.call_args_list}")
+        log.warning.assert_called_once()

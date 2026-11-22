@@ -355,6 +355,10 @@ async def _parse_kiro_stream_raw(
             async for event in _process_chunk(parser, chunk, thinking_parser):
                 yield event
         
+        # A character still waiting for bytes that never came is shown, not lost silently
+        async for event in _convert_parser_events(parser.finish(), thinking_parser):
+            yield event
+
         # Finalize thinking parser and yield any remaining content
         if thinking_parser:
             final_result = thinking_parser.finalize()
@@ -415,8 +419,27 @@ async def _process_chunk(
     Yields:
         KiroEvent objects
     """
-    events = parser.feed(chunk)
+    async for event in _convert_parser_events(parser.feed(chunk), thinking_parser):
+        yield event
+
+
+async def _convert_parser_events(
+    events: List[Dict[str, Any]],
+    thinking_parser: Optional[ThinkingParser]
+) -> AsyncGenerator[KiroEvent, None]:
+    """
+    Converts parser events into KiroEvent objects.
     
+    Args:
+        events: Events from AwsEventStreamParser.feed() or finish()
+        thinking_parser: Optional thinking parser for fake reasoning
+
+    Yields:
+        KiroEvent objects
+
+    Raises:
+        KiroStreamError: If an event reports a failure inside the stream
+    """
     for event in events:
         if event["type"] == "content":
             content = event["data"]

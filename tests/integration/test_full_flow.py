@@ -395,3 +395,132 @@ class TestHealthEndpointIntegration:
         assert root_response.json()["version"] == health_response.json()["version"]
         
         print("Health endpoints are consistent")
+
+
+# =============================================================================
+# Text integrity from Kiro frames to the client
+# =============================================================================
+
+def _delta_frames(kind: str, pieces: list) -> bytes:
+    """
+    Builds a whole Kiro response with the given deltas.
+
+    Args:
+        kind: "content", "reasoning" or "tool"
+        pieces: JSON-safe bytes of each delta
+
+    Returns:
+        The stream as bytes
+    """
+    from conftest import create_kiro_context_usage_frame, create_kiro_event_frame, create_kiro_metering_frame
+
+    if kind == "content":
+        frames = [create_kiro_event_frame("assistantResponseEvent", b'{"content":"' + p + b'"}') for p in pieces]
+    elif kind == "reasoning":
+        frames = [create_kiro_event_frame("reasoningContentEvent", b'{"text":"' + p + b'"}') for p in pieces]
+        frames.append(create_kiro_event_frame("assistantResponseEvent", {"content": "Answer."}))
+    else:
+        parts = [b'{\\"text\\":\\"'] + list(pieces) + [b'\\"}']
+        frames = [create_kiro_event_frame("toolUseEvent", {"name": "write", "toolUseId": "t1"})]
+        frames += [
+            create_kiro_event_frame("toolUseEvent", b'{"input":"' + p + b'","name":"write","toolUseId":"t1"}')
+            for p in parts
+        ]
+        frames.append(create_kiro_event_frame("toolUseEvent", {"name": "write", "stop": True, "toolUseId": "t1"}))
+    return b"".join(frames) + create_kiro_context_usage_frame(0.5) + create_kiro_metering_frame(0.1)
+
+
+async def _client_receives(path: str, kind: str, raw: bytes, size: int) -> str:
+    """
+    Runs a response through one adapter and returns what the client gets.
+
+    Args:
+        path: "openai" or "anthropic", then "stream" or "whole"
+        kind: "content", "reasoning" or "tool"
+        raw: The Kiro stream
+        size: Bytes per network chunk
+
+    Returns:
+        The received text of that kind
+    """
+    from kiro import streaming_anthropic, streaming_openai
+
+    async def aiter_bytes():
+        for start in range(0, len(raw), size):
+            yield raw[start:start + size]
+
+    response = AsyncMock()
+    response.status_code = 200
+    response.aiter_bytes = aiter_bytes
+    cache = MagicMock()
+    cache.get_max_input_tokens.return_value = 200000
+    model, auth = "claude-sonnet-5.5", MagicMock()
+    text = {"content": "", "reasoning": "", "tool": ""}
+
+    if path == "openai stream":
+        async for chunk in streaming_openai.stream_kiro_to_openai(AsyncMock(), response, model, cache, auth):
+            if not chunk.startswith("data: {"):
+                continue
+            chunk.encode("utf-8")
+            for choice in json.loads(chunk[len("data: "):]).get("choices", []):
+                text["content"] += choice["delta"].get("content") or ""
+                text["reasoning"] += choice["delta"].get("reasoning_content") or ""
+                for call in choice["delta"].get("tool_calls") or []:
+                    text["tool"] += call["function"]["arguments"]
+    elif path == "openai whole":
+        result = await streaming_openai.collect_stream_response(AsyncMock(), response, model, cache, auth)
+        message = result["choices"][0]["message"]
+        text["content"] = message.get("content") or ""
+        text["reasoning"] = message.get("reasoning_content") or ""
+        for call in message.get("tool_calls") or []:
+            text["tool"] += call["function"]["arguments"]
+    elif path == "anthropic stream":
+        async for chunk in streaming_anthropic.stream_kiro_to_anthropic(response, model, cache, auth):
+            chunk.encode("utf-8")
+            for line in chunk.split("\n"):
+                if not line.startswith("data: {"):
+                    continue
+                delta = json.loads(line[len("data: "):]).get("delta", {})
+                text["content"] += delta.get("text", "")
+                text["reasoning"] += delta.get("thinking", "")
+                text["tool"] += delta.get("partial_json", "")
+    else:
+        result = await streaming_anthropic.collect_anthropic_response(response, model, cache, auth)
+        for block in result["content"]:
+            text["content"] += block.get("text", "")
+            text["reasoning"] += block.get("thinking", "")
+            if block["type"] == "tool_use":
+                text["tool"] += json.dumps(block["input"])
+
+    return json.loads(text["tool"])["text"] if kind == "tool" else text[kind]
+
+
+class TestTextIntegrityThroughAdapters:
+    """Tests that both APIs, streaming or not, deliver exactly the text Kiro sent."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["openai stream", "openai whole", "anthropic stream", "anthropic whole"])
+    @pytest.mark.parametrize("kind", ["content", "reasoning", "tool"])
+    @pytest.mark.parametrize("size", [1, 7, 100000])
+    @pytest.mark.parametrize("pieces, expected", [
+        pytest.param([b"page 1", b"0", b"0"], "page 100", id="repeated-digit"),
+        pytest.param([b"No,", b" no,", b" no,"], "No, no, no,", id="repeated-word"),
+        pytest.param([b"a\xd0", b"\xb7b"], "a\u0437b", id="split-2-bytes"),
+        pytest.param([b"a\xe2", b"\x80\x94b"], "a\u2014b", id="split-3-bytes"),
+        pytest.param([b"\xf0\x9f", b"\x99", b"\x82"], "\U0001F642", id="split-4-bytes"),
+        pytest.param([b"end\xd0"], "end\ufffd", id="cut-at-the-end"),
+        pytest.param([b"plain ", b"text"], "plain text", id="plain"),
+    ])
+    async def test_client_receives_what_kiro_sent(self, path, kind, size, pieces, expected):
+        """
+        What it does: Runs deltas of each kind through each adapter, cut in several ways.
+        Goal: Ensure no repeat is dropped and no split character is damaged.
+        """
+        print(f"Setup: {kind} through {path}, {size} bytes per chunk...")
+        raw = _delta_frames(kind, pieces)
+
+        print("Action: Running the adapter...")
+        received = await _client_receives(path, kind, raw, size)
+
+        print(f"Comparing: Expected {expected!r}, Got {received!r}")
+        assert received == expected

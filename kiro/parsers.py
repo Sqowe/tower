@@ -24,9 +24,10 @@ Contains classes and functions for:
 - Parsing binary AWS SSE stream
 - Extracting JSON events
 - Processing tool calls
-- Content deduplication
+- Joining characters split between deltas
 """
 
+import codecs
 import json
 import re
 import struct
@@ -236,6 +237,126 @@ def deduplicate_tool_calls(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, A
     return unique
 
 
+# U+FFFD, what a decoder writes in place of bytes it can't read
+REPLACEMENT_CHARACTER = "\ufffd"
+# A byte that was not valid UTF-8 on its own, as the "surrogateescape" handler keeps it
+ESCAPED_BYTE_PATTERN = re.compile("[\udc80-\udcff]")
+# Any other lone surrogate: it stands for no byte and can't be encoded
+LONE_SURROGATE_PATTERN = re.compile("[\ud800-\udc7f\udd00-\udfff]")
+
+
+def make_encodable(text: str) -> str:
+    """
+    Replaces what can't be encoded as UTF-8 with U+FFFD.
+
+    For whole values (names, ids, signatures) and log messages. Deltas go through
+    SplitCharacterJoiner instead, which can still put their bytes together.
+
+    Args:
+        text: Text decoded with the "surrogateescape" handler
+
+    Returns:
+        Text that is safe to send and to log
+    """
+    text = LONE_SURROGATE_PATTERN.sub(REPLACEMENT_CHARACTER, text)
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+class SplitCharacterJoiner:
+    """
+    Puts together characters whose bytes are split between the deltas of one kind.
+
+    A multi-byte character can begin in one frame and end in the next. Decoded frame
+    by frame, each part turns into U+FFFD. Decoded with "surrogateescape", a part
+    keeps its bytes, and this class holds them back until the rest arrives.
+
+    The log tells where damage comes from: a join is reported at INFO, U+FFFD that was
+    already in Kiro's text and bytes that could not be joined at WARNING, each once.
+
+    Attributes:
+        kind: What the deltas are, for the log ("content", "reasoning", "tool input")
+    """
+
+    def __init__(self, kind: str) -> None:
+        """
+        Initializes the joiner.
+
+        Args:
+            kind: What the deltas are, for the log
+        """
+        self.kind = kind
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._pending = False
+        self._reported: Set[str] = set()
+
+    def join(self, delta: str) -> str:
+        """
+        Returns the text that is complete after this delta.
+
+        Args:
+            delta: Delta decoded with the "surrogateescape" handler
+
+        Returns:
+            Encodable text, empty while a character waits for the rest of its bytes
+        """
+        if not delta:
+            return ""
+        if REPLACEMENT_CHARACTER in delta:
+            self._report_once(
+                "upstream",
+                f"Kiro sent U+FFFD in {self.kind}: either the model wrote it, or the text "
+                f"was damaged before it reached the gateway.",
+            )
+        delta = LONE_SURROGATE_PATTERN.sub(REPLACEMENT_CHARACTER, delta)
+        if not self._pending and not ESCAPED_BYTE_PATTERN.search(delta):
+            return delta
+
+        was_pending = self._pending
+        text = self._decoder.decode(delta.encode("utf-8", "surrogateescape"))
+        self._pending = bool(self._decoder.getstate()[0])
+
+        if text.count(REPLACEMENT_CHARACTER) > delta.count(REPLACEMENT_CHARACTER):
+            self._report_lost()
+        elif was_pending and text and "joined" not in self._reported:
+            self._reported.add("joined")
+            logger.info(f"Joined a character split between two Kiro frames in {self.kind}.")
+        return text
+
+    def flush(self) -> str:
+        """
+        Ends the run of deltas.
+
+        Returns:
+            U+FFFD if a character never got the rest of its bytes, otherwise ""
+        """
+        if not self._pending:
+            return ""
+        text = self._decoder.decode(b"", final=True)
+        self._decoder.reset()
+        self._pending = False
+        self._report_lost()
+        return text
+
+    def _report_lost(self) -> None:
+        """Reports bytes that don't form a character."""
+        self._report_once(
+            "lost",
+            f"Bytes in {self.kind} from Kiro form no character and were replaced with U+FFFD.",
+        )
+
+    def _report_once(self, key: str, message: str) -> None:
+        """
+        Logs a warning the first time it happens.
+
+        Args:
+            key: What the warning is about
+            message: Message without any of the response text
+        """
+        if key not in self._reported:
+            self._reported.add(key)
+            logger.warning(message)
+
+
 class AwsEventStreamParser:
     """
     Parser for AWS Event Stream format.
@@ -250,6 +371,10 @@ class AwsEventStreamParser:
     
     Input that is not framed (plain JSON objects one after another) is still accepted and
     scanned for known payload shapes, as before.
+
+    Text, reasoning and tool input arrive as deltas. Every delta is passed on, one equal
+    to the previous included, and a character split between two of them is joined. The
+    caller ends the stream with finish().
     
     Events produced by feed():
     - content: Text content of response
@@ -264,7 +389,6 @@ class AwsEventStreamParser:
     
     Attributes:
         buffer: Buffer for accumulating unframed text
-        last_content: Last processed content (for deduplication)
         current_tool_call: Current incomplete tool call
         tool_calls: List of completed tool calls
     
@@ -286,11 +410,13 @@ class AwsEventStreamParser:
         ('{"usage":', 'usage'),
         ('{"contextUsagePercentage":', 'context_usage'),
     ]
+    # Payloads that carry deltas, where a character may be split between frames
+    DELTA_PAYLOAD_PREFIXES = ('{"content":', '{"name":', '{"input":')
     
     def __init__(self):
         """Initializes the parser."""
         self.buffer = ""
-        self.last_content: Optional[str] = None  # For deduplicating repeating content
+        self._start_decoding()
         self.current_tool_call: Optional[Dict[str, Any]] = None
         self.tool_calls: List[Dict[str, Any]] = []
         
@@ -300,6 +426,29 @@ class AwsEventStreamParser:
         self._framed: Optional[bool] = None
         self._unhandled_event_types: Set[str] = set()
     
+    def _start_decoding(self) -> None:
+        """Creates the decoding state of a new stream."""
+        self._text_decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
+        self._content_joiner = SplitCharacterJoiner("content")
+        self._reasoning_joiner = SplitCharacterJoiner("reasoning")
+        self._tool_input_joiner = SplitCharacterJoiner("tool input")
+
+    def finish(self) -> List[Dict[str, Any]]:
+        """
+        Ends the stream.
+
+        Tool input is completed by get_tool_calls(), as before.
+
+        Returns:
+            Events for characters that were still waiting for the rest of their bytes
+        """
+        events: List[Dict[str, Any]] = []
+        for event_type, joiner in (("reasoning", self._reasoning_joiner), ("content", self._content_joiner)):
+            tail = joiner.flush()
+            if tail:
+                events.append({"type": event_type, "data": tail})
+        return events
+
     def feed(self, chunk: bytes) -> List[Dict[str, Any]]:
         """
         Adds chunk to buffer and returns parsed events.
@@ -464,11 +613,14 @@ class AwsEventStreamParser:
             return [{"type": "exception", "data": {"exception_type": failure_type, "message": message or payload_text}}]
         
         event_type = headers.get(":event-type", "")
+        if event_type == EVENT_TYPE_REASONING or payload_text.startswith(self.DELTA_PAYLOAD_PREFIXES):
+            # Keep the bytes of a split character for the joiner
+            payload_text = payload.decode("utf-8", errors="surrogateescape")
         
         try:
             data = json.loads(payload_text) if payload_text else {}
         except json.JSONDecodeError:
-            logger.warning(f"Failed to parse JSON in Kiro '{event_type}' frame: {payload_text[:100]}")
+            logger.warning(f"Failed to parse JSON in Kiro '{event_type}' frame: {make_encodable(payload_text[:100])}")
             return []
         
         if not isinstance(data, dict):
@@ -477,9 +629,11 @@ class AwsEventStreamParser:
         if event_type == EVENT_TYPE_REASONING:
             events: List[Dict[str, Any]] = []
             if isinstance(data.get("text"), str) and data["text"]:
-                events.append({"type": "reasoning", "data": data["text"]})
+                text = self._reasoning_joiner.join(data["text"])
+                if text:
+                    events.append({"type": "reasoning", "data": text})
             if isinstance(data.get("signature"), str) and data["signature"]:
-                events.append({"type": "reasoning_signature", "data": data["signature"]})
+                events.append({"type": "reasoning_signature", "data": make_encodable(data["signature"])})
             return events
         
         if event_type == EVENT_TYPE_METADATA:
@@ -547,10 +701,8 @@ class AwsEventStreamParser:
         Returns:
             List of events in {"type": str, "data": Any} format
         """
-        try:
-            self.buffer += chunk.decode('utf-8', errors='ignore')
-        except Exception:
-            return []
+        # A network chunk can end inside a character: the decoder keeps those bytes
+        self.buffer += self._text_decoder.decode(chunk)
         
         events = []
         
@@ -583,7 +735,7 @@ class AwsEventStreamParser:
                 if event:
                     events.append(event)
             except json.JSONDecodeError:
-                logger.warning(f"Failed to parse JSON: {json_str[:100]}")
+                logger.warning(f"Failed to parse JSON: {make_encodable(json_str[:100])}")
         
         return events
     
@@ -621,11 +773,12 @@ class AwsEventStreamParser:
         if data.get('followupPrompt'):
             return None
         
-        # Deduplicate repeating content
-        if content == self.last_content:
-            return None
-        
-        self.last_content = content
+        # Every event is a delta. One equal to the previous is the model repeating itself
+        # ("10" + "0"), not a duplicate, so none is dropped
+        if content:
+            content = self._content_joiner.join(content)
+            if not content:
+                return None
         
         return {"type": "content", "data": content}
     
@@ -635,23 +788,15 @@ class AwsEventStreamParser:
         if self.current_tool_call:
             self._finalize_tool_call()
         
-        # input can be string or object
-        input_data = data.get('input', '')
-        if isinstance(input_data, dict):
-            if input_data:
-                # Non-empty dict: serialize it
-                input_str = json.dumps(input_data)
-            else:
-                # Empty dict {}: fragments will follow, use empty string
-                input_str = ''
-        else:
-            input_str = str(input_data) if input_data else ''
+        input_str = self._read_tool_input(data.get('input', ''))
+        tool_id = data.get('toolUseId', generate_tool_call_id())
+        tool_name = data.get('name', '')
         
         self.current_tool_call = {
-            "id": data.get('toolUseId', generate_tool_call_id()),
+            "id": make_encodable(tool_id) if isinstance(tool_id, str) else tool_id,
             "type": "function",
             "function": {
-                "name": data.get('name', ''),
+                "name": make_encodable(tool_name) if isinstance(tool_name, str) else tool_name,
                 "arguments": input_str
             }
         }
@@ -664,18 +809,30 @@ class AwsEventStreamParser:
     def _process_tool_input_event(self, data: dict) -> Optional[Dict[str, Any]]:
         """Processes input continuation for tool call."""
         if self.current_tool_call:
-            # input can be string or object
-            input_data = data.get('input', '')
-            if isinstance(input_data, dict):
-                if input_data:
-                    input_str = json.dumps(input_data)
-                else:
-                    input_str = ''
-            else:
-                input_str = str(input_data) if input_data else ''
+            input_str = self._read_tool_input(data.get('input', ''))
             self.current_tool_call['function']['arguments'] += input_str
         return None
     
+    def _read_tool_input(self, input_data: Any) -> str:
+        """
+        Converts the `input` field of a tool event into argument text.
+
+        Args:
+            input_data: A fragment of JSON text, or a whole object
+
+        Returns:
+            Encodable text to append to the arguments
+        """
+        if isinstance(input_data, dict):
+            # An empty object means that fragments will follow
+            if not input_data:
+                return ''
+            # A whole object can't be half of a character, so nothing waits for more bytes
+            return make_encodable(json.dumps(input_data, ensure_ascii=False))
+        if not input_data:
+            return ''
+        return self._tool_input_joiner.join(str(input_data))
+
     def _process_tool_stop_event(self, data: dict) -> Optional[Dict[str, Any]]:
         """Processes tool call end."""
         if self.current_tool_call and data.get('stop'):
@@ -687,6 +844,11 @@ class AwsEventStreamParser:
         if not self.current_tool_call:
             return
         
+        # A character the call never completed must not leak into the next call
+        tail = self._tool_input_joiner.flush()
+        if tail:
+            self.current_tool_call['function']['arguments'] += tail
+
         # Try to parse and normalize arguments as JSON
         args = self.current_tool_call['function']['arguments']
         tool_name = self.current_tool_call['function'].get('name', 'unknown')
@@ -846,7 +1008,7 @@ class AwsEventStreamParser:
     def reset(self) -> None:
         """Resets parser state."""
         self.buffer = ""
-        self.last_content = None
+        self._start_decoding()
         self.current_tool_call = None
         self.tool_calls = []
         self._frame_buffer = b""
