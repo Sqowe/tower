@@ -1,0 +1,41 @@
+Sqowe Tower
+https://github.com/sqowe/tower
+
+Sqowe Tower is a modified version of Kiro Gateway by Jwadow
+(https://github.com/jwadow/kiro-gateway). It was forked from Kiro Gateway
+version 2.4 (commit a5292ca, 2026-05-18) and has been developed
+independently since then. The complete history of the original project is
+kept in this repository.
+
+Copyright (C) 2025 Jwadow and the Kiro Gateway contributors
+Copyright (C) 2026 Sqowe Tower contributors
+
+Sqowe Tower is licensed, like Kiro Gateway, under the GNU Affero General
+Public License version 3 (see LICENSE). Source files keep the copyright
+notice of the original project.
+
+Modifications
+-------------
+
+Every commit after a5292ca is a modification made for Sqowe Tower; the git
+history records each one with its date. The main changes:
+
+2026-06  Message conversion: a bare "." instead of descriptive fillers for
+         empty content (including messages that carry only tool results),
+         and consecutive turns with the same role are merged instead of
+         being separated by invented turns.
+2026-07  Web search respects tool_choice "none" and an explicitly empty tool
+         list. An echoed "." before a tool call is removed from responses.
+2026-10  Native reasoning: thinking levels from OpenAI- and Anthropic-style
+         requests are passed to Kiro natively, and the model's reasoning is
+         returned to the client.
+2026-11  The credentials file is reread when the refresh token is rejected.
+         A truncated tool call is replaced with a notice (OpenAI API). The
+         stream parser keeps repeated deltas and characters split between
+         frames.
+2026-12  Token renewal: a token Kiro refuses (HTTP 403) is renewed at most
+         once, sign-in throttling ("slow_down") is waited out instead of
+         being reported as an ended sign-in, the sign-in service is contacted
+         at most once per 30 seconds, and the token file shared with Kiro IDE
+         is reread when it changes and receives only the renewed tokens.
+         The project is renamed to Sqowe Tower.

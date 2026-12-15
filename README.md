@@ -799,6 +799,19 @@ KIRO_API_REGION="eu-central-1"
 
 ---
 
+## 🧭 Origin
+
+Sqowe Tower continues [Kiro Gateway](https://github.com/jwadow/kiro-gateway) by [@Jwadow](https://github.com/jwadow). It was forked from Kiro Gateway 2.4 (May 18, 2026) and is developed independently; the complete history of the original project is kept in this repository. See [NOTICE](NOTICE) for details and [CONTRIBUTORS.md](CONTRIBUTORS.md) for the people who built Kiro Gateway.
+
+Main differences from Kiro Gateway 2.4:
+
+- **Native reasoning** — thinking levels from OpenAI- and Anthropic-style requests are passed to Kiro natively, and the model's reasoning is returned
+- **Sign-in that lives alongside Kiro IDE and kiro-cli** — the shared token file is reread when another app changes it and receives only the renewed tokens; a token Kiro refuses is renewed at most once; sign-in throttling is waited out; errors say what to check
+- **Cleaner conversations** — a bare "." for empty content instead of descriptive fillers, same-role turns merged instead of invented turns, an echoed "." removed before tool calls, `tool_choice: none` respected by web search
+- **More robust streaming** — repeated deltas and characters split between frames are kept intact; a truncated tool call is replaced with a notice (OpenAI API)
+
+---
+
 ## 📜 License
 
 This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**.

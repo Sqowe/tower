@@ -62,10 +62,6 @@ git push origin your-branch
 - If fixing formatting, limit it to files you're actually changing
 - Avoid auto-formatter changes across the entire codebase in the same PR as functional changes
 
-## CLA
-
-All contributors must sign the Contributor License Agreement (automated via bot).
-
 ## Questions?
 
 - **Bug reports:** [Open an issue](https://github.com/sqowe/tower/issues)

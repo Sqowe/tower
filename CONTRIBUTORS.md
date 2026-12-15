@@ -1,6 +1,6 @@
 # Contributors
 
-Thank you to all the contributors who have helped improve this project!
+Sqowe Tower continues [Kiro Gateway](https://github.com/jwadow/kiro-gateway) by [@Jwadow](https://github.com/jwadow). Thank you to everyone who built it! The people below contributed to Kiro Gateway; issue and pull request numbers refer to [jwadow/kiro-gateway](https://github.com/jwadow/kiro-gateway).
 
 ## Core Contributors
 
