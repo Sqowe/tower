@@ -173,7 +173,7 @@ class TestRootEndpoint:
         
         print(f"Result: {response.json()}")
         assert response.status_code == 200
-        assert "Kiro Gateway" in response.json()["message"]
+        assert response.json()["message"] == "Sqowe Tower is running"
     
     def test_root_returns_version(self, test_client):
         """

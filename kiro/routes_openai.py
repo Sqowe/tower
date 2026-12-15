@@ -18,7 +18,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 """
-FastAPI routes for Kiro Gateway.
+FastAPI routes for Sqowe Tower.
 
 Contains all API endpoints:
 - / and /health: Health check
@@ -36,6 +36,7 @@ from loguru import logger
 
 from kiro.config import (
     PROXY_API_KEY,
+    APP_TITLE,
     APP_VERSION,
     PROFILE_ARN,
 )
@@ -107,7 +108,7 @@ async def root():
     """
     return {
         "status": "ok",
-        "message": "Kiro Gateway is running",
+        "message": f"{APP_TITLE} is running",
         "version": APP_VERSION
     }
 

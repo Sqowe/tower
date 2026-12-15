@@ -7,6 +7,7 @@ Tests enhance_kiro_error() function and KiroErrorInfo dataclass.
 
 import pytest
 
+from kiro.config import APP_ISSUES_URL
 from kiro.kiro_errors import (
     KiroErrorInfo,
     enhance_kiro_error
@@ -605,7 +606,8 @@ class TestEnhanceImproperlyFormedRequest:
         error_info = enhance_kiro_error(error_json)
 
         assert "problem persists" in error_info.user_message
-        assert "jwadow/kiro-gateway" in error_info.user_message
+        assert error_info.user_message.endswith(f"debug logs at: {APP_ISSUES_URL}")
+        assert "jwadow" not in error_info.user_message
         assert error_info.original_message == "Improperly formed request."
 
     def test_enhance_improperly_formed_request_unknown_reason(self):

@@ -18,7 +18,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 """
-Kiro Gateway - OpenAI-compatible interface for Kiro API.
+Sqowe Tower - OpenAI- and Anthropic-compatible gateway for Kiro API.
 
 Application entry point. Creates FastAPI app and connects routes.
 
@@ -57,6 +57,7 @@ from loguru import logger
 from kiro.config import (
     APP_TITLE,
     APP_DESCRIPTION,
+    APP_ISSUES_URL,
     APP_VERSION,
     REFRESH_TOKEN,
     PROFILE_ARN,
@@ -722,7 +723,7 @@ def print_startup_banner(host: str, port: int) -> None:
     print()
     print(f"  {DIM}{'─' * 48}{RESET}")
     print(f"  {WHITE}💬 Found a bug? Need help? Have questions?{RESET}")
-    print(f"  {YELLOW}➜  https://github.com/jwadow/kiro-gateway/issues{RESET}")
+    print(f"  {YELLOW}➜  {APP_ISSUES_URL}{RESET}")
     print(f"  {DIM}{'─' * 48}{RESET}")
     print()
 

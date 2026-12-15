@@ -18,7 +18,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 """
-Kiro Gateway Configuration.
+Sqowe Tower configuration.
 
 Centralized storage for all settings, constants, and mappings.
 Loads environment variables and provides typed access to them.
@@ -622,12 +622,19 @@ ACCOUNT_CACHE_TTL: int = int(os.getenv("ACCOUNT_CACHE_TTL", "43200"))
 STATE_SAVE_INTERVAL_SECONDS: int = int(os.getenv("STATE_SAVE_INTERVAL_SECONDS", "10"))
 
 # ==================================================================================================
-# Application Version
+# Application Identity
 # ==================================================================================================
 
 APP_VERSION: str = "2.4.dev.13"
-APP_TITLE: str = "Kiro Gateway"
-APP_DESCRIPTION: str = "Proxy gateway for Kiro API (Amazon Q Developer / AWS CodeWhisperer). OpenAI and Anthropic compatible. Made by @jwadow"
+APP_TITLE: str = "Sqowe Tower"
+APP_DESCRIPTION: str = (
+    "OpenAI- and Anthropic-compatible gateway for Kiro (Amazon Q Developer / AWS CodeWhisperer). "
+    "Continues jwadow/kiro-gateway."
+)
+
+# Where the project lives; user-facing messages point here for help and bug reports
+APP_REPOSITORY_URL: str = "https://github.com/sqowe/tower"
+APP_ISSUES_URL: str = f"{APP_REPOSITORY_URL}/issues"
 
 
 def get_kiro_refresh_url(region: str) -> str:

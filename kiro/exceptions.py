@@ -18,7 +18,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 """
-Exception handlers for Kiro Gateway.
+Exception handlers for Sqowe Tower.
 
 Contains functions for handling validation errors and other exceptions
 in a JSON-serialization compatible format.

@@ -18,7 +18,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 """
-Utility functions for Kiro Gateway.
+Utility functions for Sqowe Tower.
 
 Contains functions for fingerprint generation, header formatting,
 and other common utilities.
@@ -50,6 +50,8 @@ def get_machine_fingerprint() -> str:
         
         hostname = socket.gethostname()
         username = getpass.getuser()
+        # "kiro-gateway" is kept from the original project on purpose: the fingerprint goes to
+        # Kiro in the User-Agent, and changing it would make this machine look like a new one.
         unique_string = f"{hostname}-{username}-kiro-gateway"
         
         return hashlib.sha256(unique_string.encode()).hexdigest()

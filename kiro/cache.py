@@ -18,7 +18,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 """
-Model metadata cache for Kiro Gateway.
+Model metadata cache for Sqowe Tower.
 
 Thread-safe storage for available model information
 with TTL and lazy loading support.

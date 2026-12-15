@@ -18,7 +18,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 """
-Kiro Gateway - Proxy for Kiro API.
+Sqowe Tower - OpenAI- and Anthropic-compatible gateway for Kiro API.
 
 This package provides a modular architecture for proxying
 OpenAI API requests to Kiro (AWS CodeWhisperer).
@@ -41,7 +41,8 @@ Modules:
 # This allows changing the version in only one place
 from kiro.config import APP_VERSION as __version__
 
-__author__ = "Jwadow"
+# Continues Kiro Gateway by Jwadow (https://github.com/jwadow/kiro-gateway); see NOTICE
+__author__ = "Sqowe Tower contributors"
 
 # Main components for convenient import
 from kiro.auth import KiroAuthManager

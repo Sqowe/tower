@@ -18,7 +18,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 """
-Unified Account System for Kiro Gateway.
+Unified Account System for Sqowe Tower.
 
 Manages multiple Kiro accounts with intelligent failover, sticky behavior,
 and circuit breaker pattern for reliability.

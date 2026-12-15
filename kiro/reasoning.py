@@ -18,7 +18,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 """
-Native reasoning support for Kiro Gateway.
+Native reasoning support for Sqowe Tower.
 
 Kiro controls a model's thinking through one top-level object of the
 generateAssistantResponse request, the same one the Kiro IDE sends:

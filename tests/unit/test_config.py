@@ -1116,3 +1116,60 @@ class TestNativeReasoningConfig:
         config_module = _reload_config_without_dotenv()
         
         assert config_module.NATIVE_REASONING_MODELS == []
+
+
+
+class TestApplicationIdentity:
+    """The project is Sqowe Tower; the original project is credited, not impersonated."""
+    
+    def test_title_and_links(self):
+        """
+        What it does: Reads the identity constants.
+        Purpose: Ensure the name and the help links all point to sqowe/tower.
+        """
+        from kiro.config import APP_TITLE, APP_REPOSITORY_URL, APP_ISSUES_URL
+        
+        assert APP_TITLE == "Sqowe Tower"
+        assert APP_REPOSITORY_URL == "https://github.com/sqowe/tower"
+        assert APP_ISSUES_URL == "https://github.com/sqowe/tower/issues"
+    
+    def test_description_credits_the_original_project(self):
+        """
+        What it does: Reads the description shown in the API docs.
+        Purpose: Ensure the origin stays visible after the rename.
+        """
+        from kiro.config import APP_DESCRIPTION
+        
+        assert "jwadow/kiro-gateway" in APP_DESCRIPTION
+        assert "Made by" not in APP_DESCRIPTION
+    
+    def test_package_author_is_not_the_original_author_alone(self):
+        """
+        What it does: Reads the package metadata.
+        Purpose: Ensure the package no longer claims to be authored by the original
+                 maintainer alone, and the version comes from config.
+        """
+        import kiro
+        from kiro.config import APP_VERSION
+        
+        assert kiro.__author__ == "Sqowe Tower contributors"
+        assert kiro.__version__ == APP_VERSION
+
+
+class TestMachineFingerprintUnchanged:
+    """The fingerprint sent to Kiro must not change with the project name."""
+    
+    def test_fingerprint_still_uses_the_original_suffix(self):
+        """
+        What it does: Computes the fingerprint for a fixed host and user.
+        Purpose: Ensure the rename did not change what Kiro sees in the User-Agent -
+                 a different value would make this machine look like a new device.
+        """
+        import hashlib
+        from kiro.utils import get_machine_fingerprint
+        
+        with patch("socket.gethostname", return_value="host"), patch("getpass.getuser", return_value="user"):
+            fingerprint = get_machine_fingerprint()
+        
+        print(f"Fingerprint: {fingerprint}")
+        assert fingerprint == hashlib.sha256(b"host-user-kiro-gateway").hexdigest()

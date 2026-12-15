@@ -328,6 +328,26 @@ class TestPrintStartupBanner:
         assert "/health" in captured.out
 
 
+class TestStartupBannerIdentity:
+    """The banner names the project and sends people to its own issue page."""
+    
+    def test_banner_shows_title_and_issue_page(self, capsys):
+        """
+        What it does: Prints the banner and looks for the project name and help link.
+        Purpose: Ensure bug reports go to sqowe/tower, not to the original project.
+        """
+        from main import print_startup_banner
+        from kiro.config import APP_TITLE, APP_ISSUES_URL
+        
+        print_startup_banner("127.0.0.1", 9000)
+        out = capsys.readouterr().out
+        
+        print(f"Banner:\n{out}")
+        assert APP_TITLE in out
+        assert APP_ISSUES_URL in out
+        assert "jwadow" not in out
+
+
 class TestCliHelp:
     """Tests for CLI help output."""
     
