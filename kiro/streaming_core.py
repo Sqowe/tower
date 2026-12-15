@@ -256,11 +256,8 @@ async def _strip_echoed_filler(
             held.append(event)
             held_text += event.content
             if all(ch in _FILLER_CHARS for ch in held_text):
-                logger.info(f"[filler-debug] buffering filler-only content: {held_text!r}")  # TEMP diagnostic
                 continue  # still filler-only — keep buffering
             # Real content appeared — flush the buffer and stop intercepting.
-            if len(held) > 1 or held_text != event.content:
-                logger.info(f"[filler-debug] real content after filler -> flushing {held_text!r}")  # TEMP diagnostic
             for held_event in held:
                 yield held_event
             held = []
@@ -270,9 +267,7 @@ async def _strip_echoed_filler(
         if not decided and event.type == "tool_use":
             # Tool call for a turn whose only text so far is filler → drop the echoed "."
             if held:
-                logger.info(f"[filler-debug] tool_use after filler -> DROPPING {held_text!r}")  # TEMP diagnostic
-            else:
-                logger.info("[filler-debug] tool_use with no buffered filler")  # TEMP diagnostic
+                logger.debug(f"Dropped echoed filler {held_text!r} before a tool call")
             held = []
             decided = True
             yield event
@@ -282,7 +277,6 @@ async def _strip_echoed_filler(
 
     # Stream ended with only filler buffered and no tool_use — genuine dots-only reply.
     if held and not decided:
-        logger.info(f"[filler-debug] stream end, no tool_use -> keeping filler {held_text!r}")  # TEMP diagnostic
         for held_event in held:
             yield held_event
 
