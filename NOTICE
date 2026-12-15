@@ -3,9 +3,10 @@ https://github.com/sqowe/tower
 
 Sqowe Tower is a modified version of Kiro Gateway by Jwadow
 (https://github.com/jwadow/kiro-gateway). It was forked from Kiro Gateway
-version 2.4 (commit a5292ca, 2026-05-18) and has been developed
-independently since then. The complete history of the original project is
-kept in this repository.
+version 2.4, the state of 2026-05-18 (commit
+https://github.com/jwadow/kiro-gateway/commit/a5292ca), and has been
+developed independently since then. The complete history of the original
+project, with its authors and dates, is kept in this repository.
 
 Copyright (C) 2025 Jwadow and the Kiro Gateway contributors
 Copyright (C) 2026 Sqowe Tower contributors
@@ -17,8 +18,9 @@ notice of the original project.
 Modifications
 -------------
 
-Every commit after a5292ca is a modification made for Sqowe Tower; the git
-history records each one with its date. The main changes:
+Every commit dated after 2026-05-18 is a modification made for Sqowe
+Tower; the git history records each one with its date and author. The main
+changes:
 
 2026-06  Message conversion: a bare "." instead of descriptive fillers for
          empty content (including messages that carry only tool results),
