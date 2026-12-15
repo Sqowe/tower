@@ -32,21 +32,29 @@ import json
 import os
 import re
 import sqlite3
+import time
 from datetime import datetime, timezone, timedelta
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 import httpx
 from loguru import logger
 
 from kiro.config import (
     TOKEN_REFRESH_THRESHOLD,
+    TOKEN_REFRESH_MIN_INTERVAL,
+    TOKEN_REFRESH_THROTTLE_RETRY_DELAY,
     SQLITE_READONLY,
     get_kiro_refresh_url,
     get_kiro_api_host,
     get_kiro_q_host,
     get_aws_sso_oidc_url,
+)
+from kiro.token_refresh_errors import (
+    RefreshErrorKind,
+    TokenRefreshError,
+    classify_token_refresh_error,
 )
 from kiro.utils import get_machine_fingerprint
 
@@ -168,6 +176,20 @@ class KiroAuthManager:
         self._access_token: Optional[str] = None
         self._expires_at: Optional[datetime] = None
         self._lock = asyncio.Lock()
+        
+        # Renewal bookkeeping (see TOKEN_REFRESH_MIN_INTERVAL):
+        # - when the sign-in service was last contacted (time.monotonic())
+        # - how that attempt failed, if it did, so callers within the interval get the same error
+        # - the access token issued by the last renewal that a refusal (HTTP 403) triggered;
+        #   if Kiro refuses that token too, renewing again will not help
+        self._last_refresh_attempt: Optional[float] = None
+        self._last_refresh_failure: Optional[TokenRefreshError] = None
+        self._token_renewed_after_refusal: Optional[str] = None
+        
+        # Modification time and size of the credentials file as last read or written by us.
+        # The file is shared with Kiro IDE / kiro-cli; a different value means another app
+        # renewed the token or signed in again, and its tokens are newer than ours.
+        self._creds_file_signature: Optional[Tuple[int, int]] = None
         
         # Auth type will be determined after loading credentials
         self._auth_type: AuthType = AuthType.KIRO_DESKTOP
@@ -450,6 +472,7 @@ class KiroAuthManager:
                 except Exception as e:
                     logger.warning(f"Failed to parse expiresAt: {e}")
             
+            self._creds_file_signature = self._read_file_signature(path)
             logger.info(f"Credentials loaded from {file_path}")
             
         except Exception as e:
@@ -486,11 +509,88 @@ class KiroAuthManager:
         except Exception as e:
             logger.error(f"Error loading enterprise device registration: {e}")
     
-    def _save_credentials_to_file(self) -> None:
+    @staticmethod
+    def _read_file_signature(path: Path) -> Optional[Tuple[int, int]]:
         """
-        Saves updated credentials to a JSON file.
+        Returns the modification time and size of a file, to notice changes cheaply.
         
-        Updates the existing file while preserving other fields.
+        Args:
+            path: File to look at
+        
+        Returns:
+            (modification time in nanoseconds, size in bytes), or None if the file cannot be read
+        """
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
+    
+    def _reload_credentials_file_if_changed(self) -> bool:
+        """
+        Rereads the credentials file if another app has changed it since we last read or wrote it.
+        
+        The file (e.g. ~/.aws/sso/cache/kiro-auth-token.json) is shared with Kiro IDE and
+        kiro-cli. When one of them renews the token or the user signs in again, the file holds
+        the newest tokens, and with single-use refresh tokens the copy in our memory may
+        already be void. The AWS SDK reads this file before every use for the same reason.
+        Renewing from our stale copy, or writing it back, would undo the other app's sign-in.
+        
+        Only applies when the file is the credentials store (SQLite takes priority when set).
+        
+        Returns:
+            True if the file was changed and has been reread
+        """
+        if not self._creds_file or self._sqlite_db:
+            return False
+        
+        path = Path(self._creds_file).expanduser()
+        signature = self._read_file_signature(path)
+        if signature is None or signature == self._creds_file_signature:
+            return False
+        
+        previous_refresh_token = self._refresh_token
+        self._load_credentials_from_file(self._creds_file)
+        if self._creds_file_signature != signature:
+            # The load failed (e.g. the other app was halfway through writing). Keep what we
+            # have; the next call looks again.
+            return False
+        
+        if self._refresh_token != previous_refresh_token:
+            logger.info(
+                f"Credentials file {self._creds_file} was updated by another app (Kiro IDE "
+                f"renewed the token or you signed in again); using the tokens from it"
+            )
+        else:
+            logger.debug(f"Credentials file {self._creds_file} changed on disk; reread it")
+        return True
+    
+    @staticmethod
+    def _format_expires_at(expires_at: datetime) -> str:
+        """
+        Formats an expiry time the way Kiro IDE and the AWS SDK write it in the token file.
+        
+        Args:
+            expires_at: Expiry time (timezone-aware)
+        
+        Returns:
+            UTC time with milliseconds and a "Z" suffix, e.g. "2026-12-15T08:38:33.556Z"
+        """
+        utc = expires_at.astimezone(timezone.utc)
+        return utc.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    
+    def _save_credentials_to_file(self, profile_arn: Optional[str] = None) -> None:
+        """
+        Writes renewed tokens back to the shared credentials file.
+        
+        Like the AWS SDK, only the fields the sign-in service returned are written; every
+        other field is left as the file's owner (Kiro IDE, kiro-cli) wrote it. In particular
+        the gateway's own PROFILE_ARN setting is never copied into the file: Kiro IDE keeps
+        its own profile choice, and a profile written here would leak into it.
+        
+        Args:
+            profile_arn: Profile ARN returned by the renewal itself (Kiro Desktop Auth returns
+                         one); None leaves the file's profileArn untouched
         """
         if not self._creds_file:
             return
@@ -504,18 +604,20 @@ class KiroAuthManager:
                 with open(path, 'r', encoding='utf-8') as f:
                     existing_data = json.load(f)
             
-            # Update data
+            # Update only what the renewal produced
             existing_data['accessToken'] = self._access_token
             existing_data['refreshToken'] = self._refresh_token
             if self._expires_at:
-                existing_data['expiresAt'] = self._expires_at.isoformat()
-            if self._profile_arn:
-                existing_data['profileArn'] = self._profile_arn
+                existing_data['expiresAt'] = self._format_expires_at(self._expires_at)
+            if profile_arn:
+                existing_data['profileArn'] = profile_arn
             
             # Save
             with open(path, 'w', encoding='utf-8') as f:
                 json.dump(existing_data, f, indent=2, ensure_ascii=False)
             
+            # Our own write is not a change by another app
+            self._creds_file_signature = self._read_file_signature(path)
             logger.debug(f"Credentials saved to {self._creds_file}")
             
         except Exception as e:
@@ -672,14 +774,64 @@ class KiroAuthManager:
         - KIRO_DESKTOP: Uses Kiro Desktop Auth endpoint
         - AWS_SSO_OIDC: Uses AWS SSO OIDC endpoint
         
+        A renewal the sign-in service throttles ("slow_down", HTTP 429) is tried once more
+        after TOKEN_REFRESH_THROTTLE_RETRY_DELAY seconds. Every failure is raised as a
+        classified TokenRefreshError and remembered for callers within
+        TOKEN_REFRESH_MIN_INTERVAL.
+        
+        Raises:
+            ValueError: If refresh token is not set or response doesn't contain accessToken
+            TokenRefreshError: If the sign-in service refused the renewal
+            httpx.HTTPError: On other HTTP request errors (network failures)
+        """
+        # Forget the previous outcome: only this attempt's failure may be repeated to callers
+        self._last_refresh_failure = None
+        try:
+            await self._attempt_token_renewal()
+        except httpx.HTTPStatusError as e:
+            failure = TokenRefreshError.from_status_error(e)
+            if failure.info.kind != RefreshErrorKind.THROTTLED:
+                self._last_refresh_failure = failure
+                raise failure from e
+            
+            logger.warning(
+                f"Kiro's sign-in service is throttling token renewal ({failure.info.technical_details}); "
+                f"trying once more in {TOKEN_REFRESH_THROTTLE_RETRY_DELAY:g}s"
+            )
+            await asyncio.sleep(TOKEN_REFRESH_THROTTLE_RETRY_DELAY)
+            try:
+                await self._attempt_token_renewal()
+            except httpx.HTTPStatusError as retry_error:
+                retry_failure = TokenRefreshError.from_status_error(retry_error)
+                self._last_refresh_failure = retry_failure
+                raise retry_failure from retry_error
+        
+        self._last_refresh_failure = None
+    
+    async def _attempt_token_renewal(self) -> None:
+        """
+        Contacts the sign-in service once, using the method for the auth type.
+        
         Raises:
             ValueError: If refresh token is not set or response doesn't contain accessToken
             httpx.HTTPError: On HTTP request error
         """
+        self._last_refresh_attempt = time.monotonic()
         if self._auth_type == AuthType.AWS_SSO_OIDC:
             await self._refresh_token_aws_sso_oidc()
         else:
             await self._refresh_token_kiro_desktop()
+    
+    def _refresh_attempted_recently(self) -> bool:
+        """
+        Checks whether the sign-in service was contacted within TOKEN_REFRESH_MIN_INTERVAL.
+        
+        Returns:
+            True if a renewal was attempted less than TOKEN_REFRESH_MIN_INTERVAL seconds ago
+        """
+        if self._last_refresh_attempt is None:
+            return False
+        return time.monotonic() - self._last_refresh_attempt < TOKEN_REFRESH_MIN_INTERVAL
     
     async def _refresh_token_kiro_desktop(self) -> None:
         """
@@ -738,7 +890,7 @@ class KiroAuthManager:
         if self._sqlite_db:
             self._save_credentials_to_sqlite()
         else:
-            self._save_credentials_to_file()
+            self._save_credentials_to_file(profile_arn=new_profile_arn)
     
     async def _refresh_token_aws_sso_oidc(self) -> None:
         """
@@ -774,6 +926,10 @@ class KiroAuthManager:
         try:
             await self._do_aws_sso_oidc_refresh()
         except httpx.HTTPStatusError as e:
+            # A throttled renewal ("slow_down", also sent as HTTP 400) says nothing about the
+            # token. Rereading the store would only add a second request to a busy service.
+            if classify_token_refresh_error(e.response).kind == RefreshErrorKind.THROTTLED:
+                raise
             # 400 = invalid_request, likely stale token after kiro-cli re-login
             if e.response.status_code == 400 and self._sqlite_db:
                 logger.warning("Token refresh failed with 400, reloading credentials from SQLite and retrying...")
@@ -898,6 +1054,17 @@ class KiroAuthManager:
         Thread-safe method using asyncio.Lock.
         Automatically refreshes the token if it has expired or is about to expire.
         
+        Shared stores are read first: a credentials file changed by Kiro IDE or kiro-cli is
+        reread on every call (cheap check of its modification time), and the kiro-cli
+        database is reread before a renewal.
+        
+        Renewal follows the AWS SDK's SSO token provider:
+        - the sign-in service is contacted at most once per TOKEN_REFRESH_MIN_INTERVAL;
+          within that interval the current token is used while it is valid, and an expired
+          one gets the error of the attempt that was just made
+        - if a renewal fails temporarily (throttling, server error), the current token is
+          used until it actually expires
+        
         For SQLite mode (kiro-cli): implements graceful degradation when refresh fails.
         If kiro-cli has been running and refreshing tokens in memory (without persisting
         to SQLite), the refresh_token in SQLite becomes stale. In this case, we fall back
@@ -908,8 +1075,12 @@ class KiroAuthManager:
         
         Raises:
             ValueError: If unable to obtain access token
+            TokenRefreshError: If the sign-in service refused the renewal
         """
         async with self._lock:
+            # Another app may have renewed the token or signed in again
+            self._reload_credentials_file_if_changed()
+            
             # Token is valid and not expiring soon - just return it
             if self._access_token and not self.is_token_expiring_soon():
                 return self._access_token
@@ -923,13 +1094,41 @@ class KiroAuthManager:
                     logger.debug("SQLite reload provided fresh token, no refresh needed")
                     return self._access_token
             
+            # The sign-in service was contacted moments ago: do not ask again yet
+            if self._refresh_attempted_recently():
+                if self._access_token and not self.is_token_expired():
+                    logger.debug(
+                        f"Token renewal was attempted less than {TOKEN_REFRESH_MIN_INTERVAL:g}s ago; "
+                        f"using the current token, valid until {self._expires_at.isoformat()}"
+                    )
+                    return self._access_token
+                if self._last_refresh_failure is not None:
+                    logger.warning(
+                        f"Access token has expired and the renewal attempted less than "
+                        f"{TOKEN_REFRESH_MIN_INTERVAL:g}s ago failed "
+                        f"({self._last_refresh_failure.info.technical_details}); "
+                        f"not contacting the sign-in service again yet"
+                    )
+                    raise self._last_refresh_failure.renewed()
+            
             # Try to refresh the token
             try:
                 await self._refresh_token_request()
             except httpx.HTTPStatusError as e:
+                failure = TokenRefreshError.from_status_error(e)
+                
+                # Temporary failure (throttling, server error): like the AWS SDK, keep using
+                # the current token while it is still valid instead of failing the request
+                if failure.info.is_retryable and self._access_token and not self.is_token_expired():
+                    logger.warning(
+                        f"Could not renew the access token ({failure.info.technical_details}); "
+                        f"using the current one, valid until {self._expires_at.isoformat()}"
+                    )
+                    return self._access_token
+                
                 # Graceful degradation for SQLite mode when refresh fails twice
                 # This happens when kiro-cli refreshed tokens in memory without persisting
-                if e.response.status_code == 400 and self._sqlite_db:
+                if e.response.status_code == 400 and self._sqlite_db and not failure.info.is_retryable:
                     logger.warning(
                         "Token refresh failed with 400 after SQLite reload. "
                         "This may happen if kiro-cli refreshed tokens in memory without persisting."
@@ -957,11 +1156,75 @@ class KiroAuthManager:
             
             return self._access_token
     
+    async def refresh_after_rejection(self, rejected_token: str) -> Optional[str]:
+        """
+        Finds a token worth retrying with after Kiro refused one (HTTP 403).
+        
+        A refusal is not always cured by a new token: Kiro also refuses valid tokens, for
+        example when the profile in the request is no longer available to the account. So
+        the token is renewed at most once per refusal chain, and not at all when a newer
+        token is already at hand:
+        1. Shared store first: if Kiro IDE / kiro-cli has written a newer token (or the user
+           signed in again), use that one. Renewing our stale copy instead would void theirs.
+        2. If another request has already replaced the refused token, use the current one.
+        3. If the refused token is the one a previous refusal made us renew, renewing again
+           will not help.
+        4. If the sign-in service was contacted less than TOKEN_REFRESH_MIN_INTERVAL ago,
+           do not contact it again.
+        5. Otherwise renew once.
+        
+        Args:
+            rejected_token: The access token Kiro refused
+        
+        Returns:
+            A different access token to retry with, or None when retrying cannot help (the
+            caller should then report Kiro's answer)
+        
+        Raises:
+            TokenRefreshError: If the sign-in service refused the renewal
+            ValueError: If credentials needed for the renewal are missing
+        """
+        async with self._lock:
+            if self._sqlite_db:
+                self._load_credentials_from_sqlite(self._sqlite_db)
+            else:
+                self._reload_credentials_file_if_changed()
+            
+            if self._access_token and self._access_token != rejected_token:
+                logger.info(
+                    "Kiro refused an access token that has since been replaced; "
+                    "retrying with the current one"
+                )
+                return self._access_token
+            
+            if rejected_token == self._token_renewed_after_refusal:
+                logger.warning(
+                    "Kiro refused the access token that was renewed after its previous refusal; "
+                    "renewing again would not help"
+                )
+                return None
+            
+            if self._refresh_attempted_recently():
+                logger.warning(
+                    f"Kiro refused an access token that was renewed less than "
+                    f"{TOKEN_REFRESH_MIN_INTERVAL:g}s ago; not renewing it again yet"
+                )
+                return None
+            
+            logger.info("Renewing the access token once because Kiro refused it")
+            await self._refresh_token_request()
+            self._token_renewed_after_refusal = self._access_token
+            
+            if not self._access_token or self._access_token == rejected_token:
+                return None
+            return self._access_token
+    
     async def force_refresh(self) -> str:
         """
-        Forces a token refresh.
+        Renews the token unconditionally.
         
-        Used when receiving a 403 error from the API.
+        Not used for Kiro's refusals (HTTP 403): those go through refresh_after_rejection(),
+        which avoids renewals that cannot help.
         
         Returns:
             New access token

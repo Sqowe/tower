@@ -21,7 +21,8 @@
 HTTP client for Kiro API with retry logic support.
 
 Handles:
-- 403: automatic token refresh and retry
+- 403: Kiro refused the access token - one renewal and retry when that can help,
+  otherwise Kiro's answer is returned to the caller
 - 429: exponential backoff
 - 5xx: exponential backoff
 - Timeouts: exponential backoff
@@ -32,7 +33,7 @@ with connection pooling for better resource management.
 
 import asyncio
 import json
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 from fastapi import HTTPException
@@ -40,8 +41,76 @@ from loguru import logger
 
 from kiro.config import MAX_RETRIES, BASE_RETRY_DELAY, FIRST_TOKEN_MAX_RETRIES, STREAMING_READ_TIMEOUT
 from kiro.auth import KiroAuthManager
+from kiro.token_refresh_errors import TokenRefreshError
 from kiro.utils import get_kiro_headers
 from kiro.network_errors import classify_network_error, get_short_error_message, NetworkErrorInfo
+
+
+# Longest part of Kiro's refusal text written to the log
+MAX_REFUSAL_LOG_LENGTH: int = 300
+
+
+async def read_refusal_text(response: httpx.Response) -> str:
+    """
+    Reads the body of a Kiro error response and releases its connection.
+    
+    The body stays available to later readers (httpx keeps it after aread()), so the
+    caller can still report it to the client.
+    
+    Args:
+        response: Kiro's error response (streamed or not)
+    
+    Returns:
+        The body as text, or an empty string if it cannot be read
+    """
+    try:
+        body = await response.aread()
+    except (httpx.HTTPError, httpx.StreamError) as e:
+        logger.debug(f"Could not read Kiro's error body: {e}")
+        return ""
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body).decode("utf-8", errors="replace")
+    return ""
+
+
+def summarize_refusal(body_text: str) -> str:
+    """
+    Turns Kiro's error body into one line for the log.
+    
+    Args:
+        body_text: Error body, usually JSON such as
+                   {"message": "The bearer token included in the request is invalid.",
+                    "__type": "...#AccessDeniedException"}
+    
+    Returns:
+        Message with error type and reason when present, else the raw text (shortened)
+    
+    Examples:
+        >>> summarize_refusal('{"message": "Invalid token", "__type": "x#AccessDeniedException"}')
+        'Invalid token (type: AccessDeniedException)'
+    """
+    try:
+        data: Any = json.loads(body_text)
+    except (json.JSONDecodeError, TypeError):
+        data = None
+    
+    if isinstance(data, dict):
+        message = data.get("message") or data.get("Message")
+        error_type = data.get("__type") or data.get("name")
+        reason = data.get("reason")
+        if isinstance(message, str) and message:
+            details = []
+            if isinstance(error_type, str) and error_type:
+                details.append(f"type: {error_type.rsplit('#', 1)[-1]}")
+            if isinstance(reason, str) and reason:
+                details.append(f"reason: {reason}")
+            summary = message + (f" ({', '.join(details)})" if details else "")
+            return summary[:MAX_REFUSAL_LOG_LENGTH]
+    
+    text = (body_text or "").strip()
+    if not text:
+        return "no details in the response"
+    return text[:MAX_REFUSAL_LOG_LENGTH]
 
 
 class KiroHttpClient:
@@ -49,7 +118,7 @@ class KiroHttpClient:
     HTTP client for Kiro API with retry logic support.
     
     Automatically handles errors and retries requests:
-    - 403: refreshes token and retries
+    - 403: renews the token once if that can help and retries; otherwise returns Kiro's answer
     - 429: waits with exponential backoff
     - 5xx: waits with exponential backoff
     - Timeouts: waits with exponential backoff
@@ -179,7 +248,11 @@ class KiroHttpClient:
         Executes an HTTP request with retry logic.
         
         Automatically handles various error types:
-        - 403: refreshes token via auth_manager.force_refresh() and retries
+        - 403: Kiro refused the access token. Its answer is logged, then the token is
+          renewed via auth_manager.refresh_after_rejection() and the request retried - at
+          most once per request, and only when a different token is available. A refusal
+          that a new token cannot cure (e.g. the profile is no longer available to the
+          account) is returned to the caller, which reports Kiro's message to the client.
         - 429: waits with exponential backoff (1s, 2s, 4s)
         - 5xx: waits with exponential backoff
         - Timeouts: waits with exponential backoff
@@ -198,7 +271,8 @@ class KiroHttpClient:
             httpx.Response with successful response
         
         Raises:
-            HTTPException: On failure after all attempts (502/504)
+            HTTPException: On failure after all attempts (502/504), or when no usable
+                           access token can be obtained (503, with the reason)
         """
         # Determine the number of retry attempts
         # FIRST_TOKEN_TIMEOUT is used in streaming_openai.py, not here
@@ -207,7 +281,8 @@ class KiroHttpClient:
         client = await self._get_client(stream=stream)
         last_error = None
         last_error_info: Optional[NetworkErrorInfo] = None
-        last_response: Optional[httpx.Response] = None  # Для сохранения последнего 429/5xx
+        last_response: Optional[httpx.Response] = None  # Last 403/429/5xx, returned if retries run out
+        renewed_after_refusal = False  # A 403 has already led to a new token in this request
         
         for attempt in range(max_retries):
             try:
@@ -238,10 +313,26 @@ class KiroHttpClient:
                 if response.status_code == 200:
                     return response
                 
-                # 403 - token expired, refresh and retry
+                # 403 - Kiro refused the access token
                 if response.status_code == 403:
-                    logger.warning(f"Received 403, refreshing token (attempt {attempt + 1}/{MAX_RETRIES})")
-                    await self.auth_manager.force_refresh()
+                    last_response = response
+                    refusal = summarize_refusal(await read_refusal_text(response))
+                    profile_arn = json_data.get("profileArn") if isinstance(json_data, dict) else None
+                    profile_note = f" [profile: {profile_arn}]" if profile_arn else ""
+                    logger.warning(
+                        f"Kiro refused the access token (HTTP 403, attempt {attempt + 1}/{max_retries}): "
+                        f"{refusal}{profile_note}"
+                    )
+                    
+                    if renewed_after_refusal:
+                        logger.warning("The renewed token was refused too; returning Kiro's answer")
+                        return response
+                    
+                    new_token = await self.auth_manager.refresh_after_rejection(token)
+                    if new_token is None:
+                        return response
+                    
+                    renewed_after_refusal = True
                     continue
                 
                 # 429 - rate limit, wait and retry
@@ -262,6 +353,14 @@ class KiroHttpClient:
                 
                 # Other errors - return as is
                 return response
+                
+            except TokenRefreshError as e:
+                # No usable access token: report why instead of a generic failure
+                logger.error(f"Could not get a usable Kiro access token: {e.info.technical_details}")
+                raise HTTPException(
+                    status_code=e.info.suggested_http_code,
+                    detail=e.info.user_message,
+                ) from e
                 
             except httpx.TimeoutException as e:
                 last_error = e
@@ -301,7 +400,7 @@ class KiroHttpClient:
                     if not error_info.is_retryable:
                         break  # Don't retry non-retryable errors
         
-        # If we have a last_response (429/5xx retry exhausted), return it
+        # If we have a last_response (403/429/5xx retry exhausted), return it
         # This allows the caller to see the real status code and error body
         if last_response is not None:
             logger.warning(

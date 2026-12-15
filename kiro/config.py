@@ -192,6 +192,19 @@ KIRO_Q_HOST_TEMPLATE: str = "https://runtime.{region}.kiro.dev"
 # Default 10 minutes - refresh token in advance to avoid errors
 TOKEN_REFRESH_THRESHOLD: int = 600
 
+# Shortest time between two attempts to renew the access token (seconds).
+# Mirrors the AWS SDK's SSO token provider (@aws-sdk/token-providers, fromSso): it does not
+# contact the sign-in service again within 30 seconds of an attempt and keeps using the
+# current token while that is still valid. Without this, a burst of refused requests turns
+# into a burst of renewals, which the sign-in service throttles ("slow_down").
+TOKEN_REFRESH_MIN_INTERVAL: float = 30.0
+
+# How long to wait before trying a throttled renewal once more (seconds).
+# OAuth device authorization (RFC 8628, section 3.5) tells a client that receives
+# "slow_down" to wait 5 seconds longer before its next request; AWS SSO OIDC uses the same
+# error code when it throttles token renewals.
+TOKEN_REFRESH_THROTTLE_RETRY_DELAY: float = 5.0
+
 # ==================================================================================================
 # Retry Configuration
 # ==================================================================================================

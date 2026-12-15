@@ -2408,3 +2408,84 @@ class TestChatCompletionsFailureInsideStream:
             )
         
         assert '"error"' not in response.text
+
+
+
+# =============================================================================
+# Kiro refuses the access token (HTTP 403) - end to end through the route
+# =============================================================================
+
+import httpx
+
+from conftest import (
+    KIRO_TOKEN_REFUSAL_BODY,
+    kiro_http_response,
+    real_kiro_client_over_stand_in,
+    refusing_auth_manager,
+)
+
+
+class TestChatCompletionsKiroRefusesToken:
+    """A token refusal reaches the client as Kiro's 403 with an explanation."""
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_refusal_is_reported_as_403_with_explanation(self, test_client, valid_proxy_api_key, stream):
+        """
+        What it does: Kiro answers 403 "bearer token invalid"; a new token cannot help.
+        Purpose: Ensure the client gets 403 with Kiro's words and what to check, after a
+                 single request to Kiro - not "504 Streaming failed after 3 attempts.
+                 Unknown error." after three renewals, as on 2026-12-15.
+        """
+        print(f"Setup: stream={stream}...")
+        auth = refusing_auth_manager()
+        factory, transport = real_kiro_client_over_stand_in(
+            [kiro_http_response(403, KIRO_TOKEN_REFUSAL_BODY)], auth
+        )
+
+        print("Action: POST /v1/chat/completions...")
+        with patch("kiro.routes_openai.KiroHttpClient", side_effect=factory):
+            with patch("kiro.http_client.get_kiro_headers", return_value={}):
+                response = test_client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                    json={"model": "claude-opus-5", "stream": stream, "messages": [{"role": "user", "content": "Hi"}]},
+                )
+
+        print(f"Verification: {response.status_code} {response.text[:300]}")
+        assert response.status_code == 403
+        assert "Kiro refused the access token" in response.text
+        assert "The bearer token included in the request is invalid." in response.text
+        assert "PROFILE_ARN" in response.text
+        assert "Unknown error" not in response.text
+        assert transport.send.await_count == 1
+        auth.refresh_after_rejection.assert_awaited_once_with("token_0")
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_throttled_sign_in_is_reported_as_503_temporary(self, test_client, valid_proxy_api_key, stream):
+        """
+        What it does: The sign-in service throttles the renewal ("slow_down").
+        Purpose: Ensure the client is told it is temporary - not "500 Internal Server
+                 Error: Client error '400 Bad Request' for url 'https://oidc...'".
+        """
+        from kiro.token_refresh_errors import TokenRefreshError, classify_token_refresh_error
+
+        request = httpx.Request("POST", "https://oidc.eu-west-1.amazonaws.com/token")
+        answer = httpx.Response(400, json={"error": "slow_down"}, request=request)
+        auth = refusing_auth_manager()
+        auth.get_access_token = AsyncMock(side_effect=TokenRefreshError(
+            classify_token_refresh_error(answer), request=request, response=answer
+        ))
+        factory, transport = real_kiro_client_over_stand_in([], auth)
+
+        with patch("kiro.routes_openai.KiroHttpClient", side_effect=factory):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={"model": "claude-opus-5", "stream": stream, "messages": [{"role": "user", "content": "Hi"}]},
+            )
+
+        print(f"Verification: {response.status_code} {response.text[:300]}")
+        assert response.status_code == 503
+        assert "temporarily" in response.text
+        assert "oidc" not in response.text
+        transport.send.assert_not_called()

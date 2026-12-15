@@ -25,6 +25,7 @@ def mock_auth_manager_for_http():
     manager = Mock(spec=KiroAuthManager)
     manager.get_access_token = AsyncMock(return_value="test_access_token")
     manager.force_refresh = AsyncMock(return_value="new_access_token")
+    manager.refresh_after_rejection = AsyncMock(return_value="new_access_token")
     manager.fingerprint = "test_fingerprint_12345678"
     manager._fingerprint = "test_fingerprint_12345678"
     return manager
@@ -217,8 +218,9 @@ class TestKiroHttpClientRequestWithRetry:
     @pytest.mark.asyncio
     async def test_403_triggers_token_refresh(self, mock_auth_manager_for_http):
         """
-        What it does: Verifies token refresh on 403.
-        Purpose: Ensure force_refresh() is called on 403.
+        What it does: Verifies token renewal on 403.
+        Purpose: Ensure refresh_after_rejection() is asked for a new token, with the token
+                 Kiro refused, and the request is retried with it.
         """
         print("Setup: Creating KiroHttpClient...")
         http_client = KiroHttpClient(mock_auth_manager_for_http)
@@ -242,8 +244,9 @@ class TestKiroHttpClientRequestWithRetry:
                     {"data": "value"}
                 )
         
-        print("Verification: force_refresh() called...")
-        mock_auth_manager_for_http.force_refresh.assert_called_once()
+        print("Verification: refresh_after_rejection() called with the refused token...")
+        mock_auth_manager_for_http.refresh_after_rejection.assert_called_once_with("test_access_token")
+        mock_auth_manager_for_http.force_refresh.assert_not_called()
         assert response.status_code == 200
     
     @pytest.mark.asyncio
@@ -1281,3 +1284,387 @@ class TestKiroHttpClientRequestParameters:
         assert captured_kwargs["params"]["filter"] == "active"
         assert json.loads(captured_kwargs["content"])["data"] == "value"
         assert response.status_code == 200
+
+# =============================================================================
+# Kiro refused the access token (HTTP 403)
+# =============================================================================
+#
+# Before: every 403 meant "token expired" - up to three renewals per request, Kiro's answer
+# never read, and the client got "504 Streaming failed after 3 attempts. Unknown error."
+# (also reported upstream as jwadow/kiro-gateway#203).
+
+from loguru import logger as loguru_logger
+
+from kiro.http_client import read_refusal_text, summarize_refusal
+from kiro.token_refresh_errors import TokenRefreshError, classify_token_refresh_error
+
+
+KIRO_URL = "https://runtime.eu-central-1.kiro.dev/generateAssistantResponse"
+TOKEN_REFUSED_BODY = {
+    "message": "The bearer token included in the request is invalid.",
+    "__type": "com.amazon.kiro.runtimeservice#AccessDeniedException",
+    "reason": None,
+}
+PAYLOAD = {"profileArn": "arn:aws:codewhisperer:eu-central-1:111111111111:profile/OLD", "conversationState": {}}
+
+
+def _kiro_answer(status_code: int, body: dict = None, *, streamed: bool = False) -> httpx.Response:
+    """
+    Builds a Kiro answer as httpx returns it.
+
+    Args:
+        status_code: HTTP status
+        body: JSON body
+        streamed: Whether the body is still unread (as with client.send(stream=True))
+
+    Returns:
+        httpx.Response
+    """
+    request = httpx.Request("POST", KIRO_URL)
+    content = json.dumps(body if body is not None else {}).encode()
+    if streamed:
+        return httpx.Response(status_code, stream=httpx.ByteStream(content), request=request)
+    return httpx.Response(status_code, content=content, request=request)
+
+
+def _transport(answers: list) -> MagicMock:
+    """
+    Builds a stand-in for httpx.AsyncClient that answers both request() and send().
+
+    Args:
+        answers: Responses in the order they are given out
+
+    Returns:
+        Mock client; .sent lists the headers of each request
+    """
+    remaining = list(answers)
+    client = MagicMock()
+    client.is_closed = False
+    client.sent = []
+
+    async def request(method, url, **kwargs):
+        client.sent.append(kwargs.get("headers", {}))
+        return remaining.pop(0)
+
+    def build_request(method, url, **kwargs):
+        client.sent.append(kwargs.get("headers", {}))
+        return httpx.Request(method, url)
+
+    async def send(req, stream=False):
+        return remaining.pop(0)
+
+    client.request = AsyncMock(side_effect=request)
+    client.build_request = MagicMock(side_effect=build_request)
+    client.send = AsyncMock(side_effect=send)
+    return client
+
+
+def _token_headers(auth_manager, token):
+    """Stand-in for get_kiro_headers() that only carries the token."""
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _refresh_error(body: dict, status_code: int = 400) -> TokenRefreshError:
+    """
+    Builds a classified renewal failure.
+
+    Args:
+        body: Sign-in service answer
+        status_code: HTTP status
+
+    Returns:
+        TokenRefreshError
+    """
+    request = httpx.Request("POST", "https://oidc.eu-west-1.amazonaws.com/token")
+    response = httpx.Response(status_code, json=body, request=request)
+    return TokenRefreshError(classify_token_refresh_error(response), request=request, response=response)
+
+
+@pytest.fixture
+def refusal_auth():
+    """Auth manager stand-in whose token Kiro refuses."""
+    manager = Mock(spec=KiroAuthManager)
+    manager.get_access_token = AsyncMock(return_value="token_0")
+    manager.refresh_after_rejection = AsyncMock(return_value=None)
+    manager.force_refresh = AsyncMock(return_value="unused")
+    return manager
+
+
+@pytest.fixture
+def captured_warnings():
+    """Collects loguru messages of level WARNING and above."""
+    messages = []
+    sink = loguru_logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    yield messages
+    loguru_logger.remove(sink)
+
+
+class TestKiroHttpClientKiroRefusal:
+    """Tests for the handling of HTTP 403 from Kiro."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_refusal_a_new_token_cannot_cure_is_returned_at_once(self, refusal_auth, stream):
+        """
+        What it does: Kiro refuses; the auth manager says retrying cannot help.
+        Purpose: Ensure one request, no renewal loop, and Kiro's answer (with its body)
+                 goes back to the caller for reporting.
+        """
+        print(f"Setup: stream={stream}, Kiro answers 403...")
+        transport = _transport([_kiro_answer(403, TOKEN_REFUSED_BODY, streamed=stream)])
+        http_client = KiroHttpClient(refusal_auth, shared_client=transport)
+
+        print("Action: request_with_retry()...")
+        with patch("kiro.http_client.get_kiro_headers", side_effect=_token_headers):
+            response = await http_client.request_with_retry("POST", KIRO_URL, PAYLOAD, stream=stream)
+
+        body = json.loads(await response.aread())
+        print(f"Verification: status={response.status_code}, body={body}")
+        assert response.status_code == 403
+        assert body["message"] == TOKEN_REFUSED_BODY["message"]
+        assert len(transport.sent) == 1
+        refusal_auth.refresh_after_rejection.assert_awaited_once_with("token_0")
+        refusal_auth.force_refresh.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_new_token_is_tried_once(self, refusal_auth, stream):
+        """
+        What it does: Kiro refuses the token and then the renewed one as well.
+        Purpose: Ensure exactly one retry with the new token, then Kiro's answer.
+        """
+        refusal_auth.get_access_token = AsyncMock(side_effect=["token_0", "token_1", "token_1"])
+        refusal_auth.refresh_after_rejection = AsyncMock(return_value="token_1")
+        transport = _transport([
+            _kiro_answer(403, TOKEN_REFUSED_BODY, streamed=stream),
+            _kiro_answer(403, TOKEN_REFUSED_BODY, streamed=stream),
+            _kiro_answer(200, {}, streamed=stream),
+        ])
+        http_client = KiroHttpClient(refusal_auth, shared_client=transport)
+
+        with patch("kiro.http_client.get_kiro_headers", side_effect=_token_headers):
+            response = await http_client.request_with_retry("POST", KIRO_URL, PAYLOAD, stream=stream)
+
+        tokens = [headers["Authorization"] for headers in transport.sent]
+        print(f"Verification: tokens sent={tokens}, status={response.status_code}")
+        assert response.status_code == 403
+        assert tokens == ["Bearer token_0", "Bearer token_1"]
+        refusal_auth.refresh_after_rejection.assert_awaited_once_with("token_0")
+
+    @pytest.mark.asyncio
+    async def test_retry_with_new_token_can_succeed(self, refusal_auth):
+        """
+        What it does: Kiro refuses an expired-early token and accepts the renewed one.
+        Purpose: Ensure the cure still works when it is a cure.
+        """
+        refusal_auth.get_access_token = AsyncMock(side_effect=["token_0", "token_1"])
+        refusal_auth.refresh_after_rejection = AsyncMock(return_value="token_1")
+        transport = _transport([_kiro_answer(403, TOKEN_REFUSED_BODY), _kiro_answer(200, {})])
+        http_client = KiroHttpClient(refusal_auth, shared_client=transport)
+
+        with patch("kiro.http_client.get_kiro_headers", side_effect=_token_headers):
+            response = await http_client.request_with_retry("POST", KIRO_URL, PAYLOAD, stream=False)
+
+        assert response.status_code == 200
+        assert transport.sent[1]["Authorization"] == "Bearer token_1"
+
+    @pytest.mark.asyncio
+    async def test_refusal_is_logged_with_kiros_message_and_the_profile(self, refusal_auth, captured_warnings):
+        """
+        What it does: Kiro refuses; the log is inspected.
+        Purpose: Ensure the log says what Kiro said and which profile was sent - the two
+                 facts that identified the cause on 2026-12-15, absent from the old log.
+        """
+        transport = _transport([_kiro_answer(403, TOKEN_REFUSED_BODY)])
+        http_client = KiroHttpClient(refusal_auth, shared_client=transport)
+
+        with patch("kiro.http_client.get_kiro_headers", side_effect=_token_headers):
+            await http_client.request_with_retry("POST", KIRO_URL, PAYLOAD, stream=False)
+
+        log = "\n".join(captured_warnings)
+        print(f"Verification: log=\n{log}")
+        assert "The bearer token included in the request is invalid." in log
+        assert "AccessDeniedException" in log
+        assert "profile/OLD" in log
+        assert "refreshing token" not in log
+
+    @pytest.mark.asyncio
+    async def test_refusal_never_ends_as_unknown_error(self, refusal_auth):
+        """
+        What it does: Uses up the attempts with 429, 429 and a 403 that leads to a renewal.
+        Purpose: Ensure the caller gets Kiro's last answer, never "Unknown error".
+        """
+        refusal_auth.refresh_after_rejection = AsyncMock(return_value="token_1")
+        transport = _transport([_kiro_answer(429, {}), _kiro_answer(429, {}), _kiro_answer(403, TOKEN_REFUSED_BODY)])
+        http_client = KiroHttpClient(refusal_auth, shared_client=transport)
+
+        with patch("kiro.http_client.get_kiro_headers", side_effect=_token_headers):
+            with patch("kiro.http_client.asyncio.sleep", new_callable=AsyncMock):
+                response = await http_client.request_with_retry("POST", KIRO_URL, PAYLOAD, stream=True)
+
+        print(f"Verification: status={response.status_code}")
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_payload_without_profile_is_logged_without_one(self, refusal_auth, captured_warnings):
+        """
+        What it does: Sends a payload that has no profileArn (and one that is not a dict).
+        Purpose: Ensure the log line is still produced and does not invent a profile.
+        """
+        transport = _transport([_kiro_answer(403, TOKEN_REFUSED_BODY), _kiro_answer(403, TOKEN_REFUSED_BODY)])
+        http_client = KiroHttpClient(refusal_auth, shared_client=transport)
+
+        with patch("kiro.http_client.get_kiro_headers", side_effect=_token_headers):
+            await http_client.request_with_retry("POST", KIRO_URL, {"conversationState": {}}, stream=False)
+            await http_client.request_with_retry("POST", KIRO_URL, None, stream=False)
+
+        log = "\n".join(captured_warnings)
+        assert log.count("Kiro refused the access token") == 2
+        assert "[profile:" not in log
+
+
+class TestKiroHttpClientTokenUnavailable:
+    """A token that cannot be obtained is reported with the reason, as HTTP 503."""
+
+    @pytest.mark.asyncio
+    async def test_throttled_renewal_becomes_503_saying_temporary(self, refusal_auth):
+        """
+        What it does: get_access_token() fails because the sign-in service throttles.
+        Purpose: Ensure the client is told to wait - not "Internal Server Error: Client
+                 error '400 Bad Request' for url 'https://oidc...'" as on 2026-12-15.
+        """
+        refusal_auth.get_access_token = AsyncMock(side_effect=_refresh_error({"error": "slow_down"}))
+        http_client = KiroHttpClient(refusal_auth, shared_client=_transport([]))
+
+        with pytest.raises(HTTPException) as exc_info:
+            await http_client.request_with_retry("POST", KIRO_URL, PAYLOAD, stream=True)
+
+        print(f"Verification: {exc_info.value.status_code} {exc_info.value.detail}")
+        assert exc_info.value.status_code == 503
+        assert "temporarily" in exc_info.value.detail
+        assert "oidc" not in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    async def test_rejected_renewal_after_refusal_becomes_503_saying_sign_in(self, refusal_auth):
+        """
+        What it does: Kiro refuses; the renewal it triggers is rejected by the sign-in service.
+        Purpose: Ensure the client learns that the sign-in has ended.
+        """
+        refusal_auth.refresh_after_rejection = AsyncMock(side_effect=_refresh_error({"error": "invalid_grant"}))
+        transport = _transport([_kiro_answer(403, TOKEN_REFUSED_BODY)])
+        http_client = KiroHttpClient(refusal_auth, shared_client=transport)
+
+        with patch("kiro.http_client.get_kiro_headers", side_effect=_token_headers):
+            with pytest.raises(HTTPException) as exc_info:
+                await http_client.request_with_retry("POST", KIRO_URL, PAYLOAD, stream=True)
+
+        assert exc_info.value.status_code == 503
+        assert "Sign in to Kiro again" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    async def test_token_error_is_not_retried(self, refusal_auth):
+        """
+        What it does: get_access_token() fails with a classified error.
+        Purpose: Ensure the loop stops at once instead of asking again three times.
+        """
+        refusal_auth.get_access_token = AsyncMock(side_effect=_refresh_error({"error": "invalid_grant"}))
+        http_client = KiroHttpClient(refusal_auth, shared_client=_transport([]))
+
+        with pytest.raises(HTTPException):
+            await http_client.request_with_retry("POST", KIRO_URL, PAYLOAD, stream=False)
+
+        assert refusal_auth.get_access_token.await_count == 1
+
+
+class TestSummarizeRefusal:
+    """Tests for summarize_refusal()."""
+
+    def test_message_type_and_reason(self):
+        """
+        What it does: Summarizes a full Kiro error body.
+        Purpose: Ensure the short type name and reason are kept.
+        """
+        text = json.dumps({"message": "Nope.", "__type": "a.b#AccessDeniedException", "reason": "PROFILE"})
+        assert summarize_refusal(text) == "Nope. (type: AccessDeniedException, reason: PROFILE)"
+
+    def test_name_field_is_used_for_the_type(self):
+        """
+        What it does: Uses "name" when "__type" is missing (SDK-style body).
+        Purpose: Ensure the type is shown in either form.
+        """
+        assert summarize_refusal(json.dumps({"message": "Invalid token", "name": "AccessDeniedException"})) == \
+            "Invalid token (type: AccessDeniedException)"
+
+    def test_message_only(self):
+        """
+        What it does: Summarizes a body with only a message.
+        Purpose: Ensure no empty brackets.
+        """
+        assert summarize_refusal(json.dumps({"message": "Nope."})) == "Nope."
+
+    @pytest.mark.parametrize("text, expected", [
+        ("", "no details in the response"),
+        ("   ", "no details in the response"),
+        ("Forbidden", "Forbidden"),
+        ("[1, 2]", "[1, 2]"),
+        ('{"message": ""}', '{"message": ""}'),
+        ('{"message": 5}', '{"message": 5}'),
+    ])
+    def test_bodies_without_a_usable_message(self, text, expected):
+        """
+        What it does: Summarizes bodies that are empty, not JSON, or lack a text message.
+        Purpose: Ensure the raw text is shown rather than nothing.
+        """
+        assert summarize_refusal(text) == expected
+
+    def test_long_body_is_shortened(self):
+        """
+        What it does: Summarizes a huge body.
+        Purpose: Ensure the log line stays bounded.
+        """
+        from kiro.http_client import MAX_REFUSAL_LOG_LENGTH
+        assert len(summarize_refusal("x" * 10_000)) == MAX_REFUSAL_LOG_LENGTH
+        assert len(summarize_refusal(json.dumps({"message": "y" * 10_000}))) == MAX_REFUSAL_LOG_LENGTH
+
+
+class TestReadRefusalText:
+    """Tests for read_refusal_text()."""
+
+    @pytest.mark.asyncio
+    async def test_reads_and_keeps_the_body(self):
+        """
+        What it does: Reads a streamed error body.
+        Purpose: Ensure the text is returned and stays readable for the route.
+        """
+        response = _kiro_answer(403, {"message": "Nope."}, streamed=True)
+        assert json.loads(await read_refusal_text(response))["message"] == "Nope."
+        assert json.loads(await response.aread())["message"] == "Nope."
+
+    @pytest.mark.asyncio
+    async def test_closed_stream_gives_empty_text(self):
+        """
+        What it does: Reads a body whose stream was already closed.
+        Purpose: Ensure the error path does not raise.
+        """
+        response = _kiro_answer(403, {"message": "Nope."}, streamed=True)
+        await response.aclose()
+        assert await read_refusal_text(response) == ""
+
+    @pytest.mark.asyncio
+    async def test_invalid_utf8_is_replaced(self):
+        """
+        What it does: Reads a body that is not valid UTF-8.
+        Purpose: Ensure decoding never fails.
+        """
+        response = httpx.Response(403, content=b"\xff\xfeNope", request=httpx.Request("POST", KIRO_URL))
+        assert (await read_refusal_text(response)).endswith("Nope")
+
+    @pytest.mark.asyncio
+    async def test_non_bytes_body_gives_empty_text(self):
+        """
+        What it does: Reads from a stand-in whose aread() returns something odd.
+        Purpose: Ensure only real bytes are decoded.
+        """
+        response = AsyncMock()
+        response.aread = AsyncMock(return_value=None)
+        assert await read_refusal_text(response) == ""

@@ -4457,3 +4457,855 @@ class TestKiroAuthManagerCredsFileReloadOnRejectedToken:
 
         print(f"Verification: tokens tried: {tried}")
         assert tried == ["only"]
+
+
+# =============================================================================
+# Renewal discipline: throttling, renewal interval, refusals, shared file
+# =============================================================================
+#
+# Background (2026-12-15): Kiro refused every request (HTTP 403) because the configured
+# profile had been withdrawn. The gateway answered each refusal with up to three renewals,
+# the sign-in service started throttling ("slow_down", sent as HTTP 400), the throttling was
+# reported as "sign in again", and every renewal was written into the token file shared with
+# Kiro IDE - together with the gateway's own PROFILE_ARN - undoing the IDE's fresh sign-in.
+# The tests below pin down the behaviour that replaces this.
+
+import os
+import re
+import time
+
+from kiro.config import TOKEN_REFRESH_MIN_INTERVAL, TOKEN_REFRESH_THROTTLE_RETRY_DELAY
+from kiro.token_refresh_errors import RefreshErrorKind, TokenRefreshError
+
+
+OIDC_TOKEN_URL = "https://oidc.eu-west-1.amazonaws.com/token"
+
+
+def _oidc_ok(access_token: str, refresh_token: str = None, expires_in: int = 3600) -> httpx.Response:
+    """
+    Builds a successful AWS SSO OIDC renewal answer.
+
+    Args:
+        access_token: New access token
+        refresh_token: New refresh token (defaults to "<access_token>_refresh")
+        expires_in: Lifetime in seconds
+
+    Returns:
+        httpx.Response with status 200
+    """
+    return httpx.Response(
+        200,
+        json={
+            "accessToken": access_token,
+            "refreshToken": refresh_token or f"{access_token}_refresh",
+            "expiresIn": expires_in,
+            "tokenType": "Bearer",
+        },
+        request=httpx.Request("POST", OIDC_TOKEN_URL),
+    )
+
+
+def _sign_in_error(status_code: int, body: dict = None, url: str = OIDC_TOKEN_URL) -> httpx.Response:
+    """
+    Builds a failed renewal answer.
+
+    Args:
+        status_code: HTTP status
+        body: JSON body
+        url: Address of the sign-in service
+
+    Returns:
+        httpx.Response whose raise_for_status() raises
+    """
+    request = httpx.Request("POST", url)
+    if body is None:
+        return httpx.Response(status_code, request=request)
+    return httpx.Response(status_code, json=body, request=request)
+
+
+SLOW_DOWN = {"error": "slow_down", "error_description": "Too many requests from Identity Center instance"}
+INVALID_GRANT = {"error": "invalid_grant", "error_description": "Invalid refresh token"}
+
+
+class _SignInService:
+    """
+    Stand-in for the sign-in service: answers renewals in order and records each request.
+
+    An answer may also be an exception instance, raised instead of answering.
+    """
+
+    def __init__(self, answers: list):
+        """
+        Args:
+            answers: Responses (or exceptions) in the order they are given out
+        """
+        self.answers = list(answers)
+        self.requests = []
+
+    def patched(self):
+        """
+        Returns a patch that routes kiro.auth's HTTP client to this stand-in.
+
+        Returns:
+            unittest.mock patcher (context manager)
+        """
+        async def post(url, json=None, headers=None):
+            self.requests.append({"url": url, "json": json})
+            if not self.answers:
+                raise AssertionError("Unexpected extra renewal request")
+            answer = self.answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        client = AsyncMock()
+        client.post = AsyncMock(side_effect=post)
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        return patch("kiro.auth.httpx.AsyncClient", return_value=client)
+
+
+def _oidc_manager(access_token: str = "token_0", expired: bool = True) -> KiroAuthManager:
+    """
+    Builds an AWS SSO OIDC manager without a credentials store.
+
+    Args:
+        access_token: Current access token
+        expired: Whether the current token has already expired
+
+    Returns:
+        KiroAuthManager
+    """
+    manager = KiroAuthManager(
+        refresh_token="refresh_0",
+        client_id="client_id",
+        client_secret="client_secret",
+        region="eu-west-1",
+    )
+    manager._access_token = access_token
+    if expired:
+        manager._expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    else:
+        manager._expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+    return manager
+
+
+def _pretend_last_attempt_was_long_ago(manager: KiroAuthManager) -> None:
+    """
+    Moves the last renewal attempt out of the minimum interval.
+
+    Args:
+        manager: Manager under test
+    """
+    manager._last_refresh_attempt = time.monotonic() - TOKEN_REFRESH_MIN_INTERVAL - 1
+
+
+@pytest.fixture
+def no_sleep():
+    """Replaces the pause before retrying a throttled renewal; yields the mock."""
+    with patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        yield sleep
+
+
+class TestKiroAuthManagerThrottledRenewal:
+    """A throttled renewal is waited out once and never blamed on the token."""
+
+    @pytest.mark.asyncio
+    async def test_slow_down_is_retried_once_after_a_pause(self, no_sleep):
+        """
+        What it does: Throttles the first renewal, accepts the second.
+        Purpose: Ensure a short wait is enough and the request succeeds.
+        """
+        print("Setup: Expired token; service answers slow_down, then a new token...")
+        manager = _oidc_manager()
+        service = _SignInService([_sign_in_error(400, SLOW_DOWN), _oidc_ok("token_1")])
+
+        print("Action: get_access_token()...")
+        with service.patched():
+            token = await manager.get_access_token()
+
+        print(f"Verification: token={token}, requests={len(service.requests)}")
+        assert token == "token_1"
+        assert len(service.requests) == 2
+        no_sleep.assert_awaited_once_with(TOKEN_REFRESH_THROTTLE_RETRY_DELAY)
+        assert manager._last_refresh_failure is None
+
+    @pytest.mark.asyncio
+    async def test_persistent_slow_down_raises_classified_error(self, no_sleep):
+        """
+        What it does: Throttles both renewals while the token has expired.
+        Purpose: Ensure exactly one retry and an error that says "temporary".
+        """
+        print("Setup: Expired token; service keeps throttling...")
+        manager = _oidc_manager()
+        service = _SignInService([_sign_in_error(400, SLOW_DOWN), _sign_in_error(400, SLOW_DOWN)])
+
+        print("Action: get_access_token()...")
+        with service.patched():
+            with pytest.raises(TokenRefreshError) as exc_info:
+                await manager.get_access_token()
+
+        print(f"Verification: kind={exc_info.value.info.kind}, requests={len(service.requests)}")
+        assert exc_info.value.info.kind == RefreshErrorKind.THROTTLED
+        assert isinstance(exc_info.value, httpx.HTTPStatusError)
+        assert "temporarily" in exc_info.value.info.user_message
+        assert len(service.requests) == 2
+
+    @pytest.mark.asyncio
+    async def test_slow_down_keeps_using_a_still_valid_token(self, no_sleep):
+        """
+        What it does: Throttles renewal of a token that expires soon but still works.
+        Purpose: Ensure the request goes ahead with the current token (AWS SDK behaviour).
+        """
+        print("Setup: Token valid for 5 more minutes; service throttles...")
+        manager = _oidc_manager(access_token="still_valid")
+        manager._expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+        service = _SignInService([_sign_in_error(400, SLOW_DOWN), _sign_in_error(429)])
+
+        print("Action: get_access_token()...")
+        with service.patched():
+            token = await manager.get_access_token()
+
+        print(f"Verification: token={token}")
+        assert token == "still_valid"
+
+    @pytest.mark.asyncio
+    async def test_slow_down_does_not_reload_the_credentials_file(self, temp_aws_sso_creds_file, no_sleep):
+        """
+        What it does: Throttles renewal for a manager that reads a credentials file.
+        Purpose: Ensure throttling is not handled as a rejected token: no reread of the
+                 file and no "sign in again" verdict (the 2026-12-15 log said exactly that).
+        """
+        print("Setup: File-based manager with an expired token...")
+        manager = KiroAuthManager(creds_file=temp_aws_sso_creds_file)
+        manager._expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        service = _SignInService([_sign_in_error(400, SLOW_DOWN), _sign_in_error(400, SLOW_DOWN)])
+
+        print("Action: get_access_token()...")
+        with service.patched():
+            with patch.object(manager, "_load_credentials_from_file", wraps=manager._load_credentials_from_file) as reload:
+                with pytest.raises(TokenRefreshError) as exc_info:
+                    await manager.get_access_token()
+
+        print(f"Verification: reloads={reload.call_count}, kind={exc_info.value.info.kind}")
+        reload.assert_not_called()
+        assert exc_info.value.info.kind == RefreshErrorKind.THROTTLED
+        assert "Sign in" not in exc_info.value.info.user_message
+
+    @pytest.mark.asyncio
+    async def test_slow_down_in_sqlite_mode_is_not_reported_as_kiro_cli_login(self, no_sleep):
+        """
+        What it does: Throttles renewal in kiro-cli (SQLite) mode with an expired token.
+        Purpose: Ensure the SQLite fallback does not turn throttling into "run kiro-cli login".
+        """
+        print("Setup: SQLite-mode manager whose database reload changes nothing...")
+        manager = _oidc_manager()
+        manager._sqlite_db = "/fake/data.sqlite3"
+        service = _SignInService([_sign_in_error(400, SLOW_DOWN), _sign_in_error(400, SLOW_DOWN)])
+
+        print("Action: get_access_token()...")
+        with service.patched():
+            with patch.object(manager, "_load_credentials_from_sqlite") as reload:
+                with pytest.raises(TokenRefreshError) as exc_info:
+                    await manager.get_access_token()
+
+        print(f"Verification: kind={exc_info.value.info.kind}")
+        assert exc_info.value.info.kind == RefreshErrorKind.THROTTLED
+        # One reread before renewing (existing behaviour); none because of the throttling
+        assert reload.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_rejected_token_is_not_retried_after_a_pause(self, no_sleep):
+        """
+        What it does: Rejects the refresh token.
+        Purpose: Ensure no pause and no second request: waiting cannot fix a rejection.
+        """
+        manager = _oidc_manager()
+        service = _SignInService([_sign_in_error(400, INVALID_GRANT)])
+
+        with service.patched():
+            with pytest.raises(TokenRefreshError) as exc_info:
+                await manager.get_access_token()
+
+        print(f"Verification: kind={exc_info.value.info.kind}")
+        assert exc_info.value.info.kind == RefreshErrorKind.TOKEN_REJECTED
+        assert len(service.requests) == 1
+        no_sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_kiro_desktop_429_is_retried(self, no_sleep):
+        """
+        What it does: Throttles a Kiro Desktop Auth renewal with HTTP 429.
+        Purpose: Ensure both sign-in methods get the same treatment.
+        """
+        print("Setup: Kiro Desktop manager with an expired token...")
+        manager = KiroAuthManager(refresh_token="desktop_refresh", region="us-east-1")
+        manager._access_token = "old"
+        manager._expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        ok = httpx.Response(
+            200,
+            json={"accessToken": "desktop_new", "refreshToken": "r2", "expiresIn": 3600},
+            request=httpx.Request("POST", "https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken"),
+        )
+        service = _SignInService([_sign_in_error(429, url="https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken"), ok])
+
+        with service.patched():
+            token = await manager.get_access_token()
+
+        print(f"Verification: token={token}")
+        assert manager.auth_type == AuthType.KIRO_DESKTOP
+        assert token == "desktop_new"
+        assert len(service.requests) == 2
+
+
+class TestKiroAuthManagerRenewalInterval:
+    """The sign-in service is contacted at most once per TOKEN_REFRESH_MIN_INTERVAL."""
+
+    @pytest.mark.asyncio
+    async def test_failed_renewal_is_not_repeated_within_the_interval(self):
+        """
+        What it does: Fails a renewal, then asks for a token again right away.
+        Purpose: Ensure the second caller gets the same error without a second request
+                 (two requests 3 s apart each hit the throttled service on 2026-12-15).
+        """
+        print("Setup: Expired token; service rejects once...")
+        manager = _oidc_manager()
+        service = _SignInService([_sign_in_error(400, INVALID_GRANT)])
+
+        print("Action: Two calls in a row...")
+        with service.patched():
+            with pytest.raises(TokenRefreshError) as first:
+                await manager.get_access_token()
+            with pytest.raises(TokenRefreshError) as second:
+                await manager.get_access_token()
+
+        print(f"Verification: requests={len(service.requests)}")
+        assert len(service.requests) == 1
+        assert second.value.info == first.value.info
+        assert second.value is not first.value
+
+    @pytest.mark.asyncio
+    async def test_renewal_is_attempted_again_after_the_interval(self):
+        """
+        What it does: Fails a renewal, lets the interval pass, asks again.
+        Purpose: Ensure the gateway recovers on its own once the interval is over.
+        """
+        manager = _oidc_manager()
+        service = _SignInService([_sign_in_error(400, INVALID_GRANT), _oidc_ok("token_1")])
+
+        with service.patched():
+            with pytest.raises(TokenRefreshError):
+                await manager.get_access_token()
+            _pretend_last_attempt_was_long_ago(manager)
+            token = await manager.get_access_token()
+
+        print(f"Verification: token={token}")
+        assert token == "token_1"
+        assert manager._last_refresh_failure is None
+
+    @pytest.mark.asyncio
+    async def test_still_valid_token_is_served_within_the_interval(self):
+        """
+        What it does: Fails renewal of a token that expires soon, then asks again.
+        Purpose: Ensure the second call serves the still-valid token without contacting the
+                 service (the first call reports the rejection, as before).
+        """
+        manager = _oidc_manager(access_token="expiring")
+        manager._expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+        service = _SignInService([_sign_in_error(400, INVALID_GRANT)])
+
+        with service.patched():
+            with pytest.raises(TokenRefreshError):
+                await manager.get_access_token()
+            token = await manager.get_access_token()
+
+        print(f"Verification: token={token}, requests={len(service.requests)}")
+        assert token == "expiring"
+        assert len(service.requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_network_failure_does_not_repeat_an_older_error(self):
+        """
+        What it does: Rejects a renewal, later fails one on the network, then asks again.
+        Purpose: Ensure an old remembered failure is not reported for a newer attempt.
+        """
+        manager = _oidc_manager()
+        service = _SignInService([
+            _sign_in_error(400, INVALID_GRANT),
+            httpx.ConnectError("no route"),
+            _oidc_ok("token_2"),
+        ])
+
+        with service.patched():
+            with pytest.raises(TokenRefreshError):
+                await manager.get_access_token()
+            _pretend_last_attempt_was_long_ago(manager)
+            with pytest.raises(httpx.ConnectError):
+                await manager.get_access_token()
+            print(f"Check: remembered failure after network error = {manager._last_refresh_failure}")
+            assert manager._last_refresh_failure is None
+            token = await manager.get_access_token()
+
+        print(f"Verification: token={token}")
+        assert token == "token_2"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_callers_share_one_renewal(self):
+        """
+        What it does: Five callers ask for a token while it has expired.
+        Purpose: Ensure one renewal serves all of them.
+        """
+        manager = _oidc_manager()
+        service = _SignInService([_oidc_ok("token_1")])
+
+        with service.patched():
+            tokens = await asyncio.gather(*[manager.get_access_token() for _ in range(5)])
+
+        print(f"Verification: tokens={tokens}")
+        assert tokens == ["token_1"] * 5
+        assert len(service.requests) == 1
+
+
+class TestKiroAuthManagerRefreshAfterRejection:
+    """Kiro refused a token (HTTP 403): renew only when that can help."""
+
+    @pytest.mark.asyncio
+    async def test_first_refusal_renews_once(self):
+        """
+        What it does: Reports a refusal of a token that was not renewed recently.
+        Purpose: Ensure one renewal and the new token are returned.
+        """
+        manager = _oidc_manager(access_token="token_0", expired=False)
+        service = _SignInService([_oidc_ok("token_1")])
+
+        with service.patched():
+            new_token = await manager.refresh_after_rejection("token_0")
+
+        print(f"Verification: new_token={new_token}")
+        assert new_token == "token_1"
+        assert len(service.requests) == 1
+        assert manager._token_renewed_after_refusal == "token_1"
+
+    @pytest.mark.asyncio
+    async def test_refusal_of_the_renewed_token_does_not_renew_again(self):
+        """
+        What it does: Refuses the token that the previous refusal produced, much later.
+        Purpose: Ensure a refusal a new token did not cure stops causing renewals (a
+                 withdrawn profile is refused whatever the token).
+        """
+        manager = _oidc_manager(access_token="token_0", expired=False)
+        service = _SignInService([_oidc_ok("token_1")])
+
+        with service.patched():
+            await manager.refresh_after_rejection("token_0")
+            _pretend_last_attempt_was_long_ago(manager)
+            new_token = await manager.refresh_after_rejection("token_1")
+
+        print(f"Verification: new_token={new_token}, requests={len(service.requests)}")
+        assert new_token is None
+        assert len(service.requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_refusal_right_after_a_renewal_does_not_renew(self):
+        """
+        What it does: Renews an expired token, then reports that Kiro refused it.
+        Purpose: Ensure a token issued seconds ago is not renewed again - the 2026-12-15
+                 pattern of renew, 403, renew, 403.
+        """
+        manager = _oidc_manager()
+        service = _SignInService([_oidc_ok("token_1")])
+
+        with service.patched():
+            token = await manager.get_access_token()
+            new_token = await manager.refresh_after_rejection(token)
+
+        print(f"Verification: new_token={new_token}, requests={len(service.requests)}")
+        assert new_token is None
+        assert len(service.requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_replaced_token_is_returned_without_renewal(self):
+        """
+        What it does: Reports a refusal of a token that another request already replaced.
+        Purpose: Ensure the current token is used and the service is not contacted.
+        """
+        manager = _oidc_manager(access_token="token_1", expired=False)
+        service = _SignInService([])
+
+        with service.patched():
+            new_token = await manager.refresh_after_rejection("token_0")
+
+        assert new_token == "token_1"
+        assert service.requests == []
+
+    @pytest.mark.asyncio
+    async def test_renewal_returning_the_same_token_gives_none(self):
+        """
+        What it does: Lets the renewal hand back the refused token.
+        Purpose: Ensure the caller is not told to retry with the token Kiro just refused.
+        """
+        manager = _oidc_manager(access_token="token_0", expired=False)
+        service = _SignInService([_oidc_ok("token_0")])
+
+        with service.patched():
+            new_token = await manager.refresh_after_rejection("token_0")
+
+        assert new_token is None
+
+    @pytest.mark.asyncio
+    async def test_failed_renewal_raises_classified_error(self):
+        """
+        What it does: Rejects the renewal that a refusal triggered.
+        Purpose: Ensure the caller learns that the sign-in itself has ended.
+        """
+        manager = _oidc_manager(access_token="token_0", expired=False)
+        service = _SignInService([_sign_in_error(400, INVALID_GRANT)])
+
+        with service.patched():
+            with pytest.raises(TokenRefreshError) as exc_info:
+                await manager.refresh_after_rejection("token_0")
+
+        assert exc_info.value.info.kind == RefreshErrorKind.TOKEN_REJECTED
+
+    @pytest.mark.asyncio
+    async def test_concurrent_refusals_share_one_renewal(self):
+        """
+        What it does: Three requests report a refusal of the same token at once.
+        Purpose: Ensure one renewal; the others reuse its token.
+        """
+        manager = _oidc_manager(access_token="token_0", expired=False)
+        service = _SignInService([_oidc_ok("token_1")])
+
+        with service.patched():
+            results = await asyncio.gather(*[manager.refresh_after_rejection("token_0") for _ in range(3)])
+
+        print(f"Verification: results={results}")
+        assert results == ["token_1"] * 3
+        assert len(service.requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_kiro_cli_token_is_used_instead_of_renewing(self):
+        """
+        What it does: Reports a refusal while kiro-cli has stored a newer token in SQLite.
+        Purpose: Ensure the gateway takes kiro-cli's token instead of renewing and voiding
+                 it (the token race described in jwadow/kiro-gateway#203).
+        """
+        manager = _oidc_manager(access_token="token_0", expired=False)
+        manager._sqlite_db = "/fake/data.sqlite3"
+        service = _SignInService([])
+
+        def kiro_cli_wrote_newer_token(db_path):
+            manager._access_token = "kiro_cli_token"
+
+        with service.patched():
+            with patch.object(manager, "_load_credentials_from_sqlite", side_effect=kiro_cli_wrote_newer_token):
+                new_token = await manager.refresh_after_rejection("token_0")
+
+        assert new_token == "kiro_cli_token"
+        assert service.requests == []
+
+    @pytest.mark.asyncio
+    async def test_force_refresh_still_renews_unconditionally(self):
+        """
+        What it does: Calls force_refresh() right after a renewal.
+        Purpose: Ensure the explicit method keeps its meaning.
+        """
+        manager = _oidc_manager()
+        service = _SignInService([_oidc_ok("token_1"), _oidc_ok("token_2")])
+
+        with service.patched():
+            await manager.get_access_token()
+            token = await manager.force_refresh()
+
+        assert token == "token_2"
+        assert len(service.requests) == 2
+
+
+class TestKiroAuthManagerSharedCredentialsFile:
+    """The token file is shared with Kiro IDE: read its changes, write back only tokens."""
+
+    @pytest.fixture
+    def idc_files(self, tmp_path, monkeypatch):
+        """
+        Creates the files an Enterprise (IAM Identity Center) Kiro IDE sign-in leaves.
+
+        Mirrors ~/.aws/sso/cache on the machine of the 2026-12-15 incident: the token file
+        has no profileArn; client credentials live in a separate registration file named
+        after clientIdHash.
+
+        Returns:
+            Path of the token file
+        """
+        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+        cache = tmp_path / ".aws" / "sso" / "cache"
+        cache.mkdir(parents=True)
+        (cache / "hash_1.json").write_text(json.dumps({
+            "clientId": "client_1",
+            "clientSecret": "secret_1",
+            "expiresAt": "2099-03-15T07:38:29.000Z",
+        }))
+        token_file = cache / "kiro-auth-token.json"
+        token_file.write_text(json.dumps({
+            "accessToken": "ide_access_1",
+            "refreshToken": "ide_refresh_1",
+            "expiresAt": "2099-01-01T00:00:00.000Z",
+            "clientIdHash": "hash_1",
+            "authMethod": "IdC",
+            "provider": "Enterprise",
+            "region": "eu-west-1",
+        }))
+        return token_file
+
+    @staticmethod
+    def _write_as_kiro_ide(path: Path, data: dict) -> None:
+        """
+        Rewrites the token file the way another app would, with a later modification time.
+
+        Args:
+            path: Token file
+            data: New content
+        """
+        before = path.stat().st_mtime_ns
+        path.write_text(json.dumps(data))
+        later = before + 1_000_000_000
+        os.utime(path, ns=(later, later))
+
+    @staticmethod
+    def _expire(manager: KiroAuthManager) -> None:
+        """
+        Makes the manager's token expired.
+
+        Args:
+            manager: Manager under test
+        """
+        manager._expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+
+    @pytest.mark.asyncio
+    async def test_renewal_does_not_copy_the_gateways_profile_into_the_file(self, idc_files):
+        """
+        What it does: Renews with PROFILE_ARN configured for the gateway.
+        Purpose: Ensure the gateway's profile is not written into Kiro IDE's file, where it
+                 replaced the IDE's own profile choice on 2026-12-15.
+        """
+        print("Setup: Gateway configured with a profile; IDE file has none...")
+        manager = KiroAuthManager(
+            creds_file=str(idc_files),
+            profile_arn="arn:aws:codewhisperer:eu-central-1:111111111111:profile/OLD",
+        )
+        self._expire(manager)
+        service = _SignInService([_oidc_ok("gw_access_2", "gw_refresh_2")])
+
+        print("Action: get_access_token() renews...")
+        with service.patched():
+            await manager.get_access_token()
+
+        data = json.loads(idc_files.read_text())
+        print(f"Verification: file keys={sorted(data)}")
+        assert "profileArn" not in data
+        assert data["accessToken"] == "gw_access_2"
+        assert data["refreshToken"] == "gw_refresh_2"
+        assert data["clientIdHash"] == "hash_1"
+        assert data["authMethod"] == "IdC"
+        assert data["provider"] == "Enterprise"
+        assert data["region"] == "eu-west-1"
+        assert manager.profile_arn == "arn:aws:codewhisperer:eu-central-1:111111111111:profile/OLD"
+
+    @pytest.mark.asyncio
+    async def test_expiry_is_written_like_kiro_ide_and_read_back(self, idc_files):
+        """
+        What it does: Renews and reads the written expiry back.
+        Purpose: Ensure the format matches what Kiro IDE and the AWS SDK write and that the
+                 gateway itself parses it to the millisecond.
+        """
+        manager = KiroAuthManager(creds_file=str(idc_files))
+        self._expire(manager)
+        service = _SignInService([_oidc_ok("gw_access_2")])
+
+        with service.patched():
+            await manager.get_access_token()
+
+        written = json.loads(idc_files.read_text())["expiresAt"]
+        print(f"Verification: expiresAt={written}")
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", written)
+        reread = KiroAuthManager(creds_file=str(idc_files))
+        assert abs((reread._expires_at - manager._expires_at).total_seconds()) < 0.001
+
+    @pytest.mark.asyncio
+    async def test_kiro_desktop_renewal_writes_the_profile_it_returned(self, temp_creds_file):
+        """
+        What it does: Renews a Kiro Desktop sign-in whose answer carries a profile.
+        Purpose: Ensure a profile issued by the sign-in service itself is still stored.
+        """
+        manager = KiroAuthManager(creds_file=temp_creds_file)
+        manager._expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        ok = httpx.Response(
+            200,
+            json={"accessToken": "a2", "refreshToken": "r2", "expiresIn": 3600,
+                  "profileArn": "arn:aws:codewhisperer:us-east-1:123456789:profile/NEW"},
+            request=httpx.Request("POST", "https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken"),
+        )
+        with _SignInService([ok]).patched():
+            await manager.get_access_token()
+
+        data = json.loads(Path(temp_creds_file).read_text())
+        assert data["profileArn"] == "arn:aws:codewhisperer:us-east-1:123456789:profile/NEW"
+
+    @pytest.mark.asyncio
+    async def test_kiro_desktop_renewal_without_profile_keeps_the_files_profile(self, temp_creds_file):
+        """
+        What it does: Renews a Kiro Desktop sign-in whose answer has no profile, with a
+                      different profile configured for the gateway.
+        Purpose: Ensure the file keeps the profile its owner wrote.
+        """
+        manager = KiroAuthManager(creds_file=temp_creds_file)
+        manager._profile_arn = "arn:aws:codewhisperer:us-east-1:999:profile/GATEWAY"
+        manager._expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        ok = httpx.Response(
+            200,
+            json={"accessToken": "a2", "refreshToken": "r2", "expiresIn": 3600},
+            request=httpx.Request("POST", "https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken"),
+        )
+        with _SignInService([ok]).patched():
+            await manager.get_access_token()
+
+        data = json.loads(Path(temp_creds_file).read_text())
+        assert data["profileArn"] == "arn:aws:codewhisperer:us-east-1:123456789:profile/test"
+
+    @pytest.mark.asyncio
+    async def test_new_sign_in_by_kiro_ide_is_adopted_without_renewal(self, idc_files, tmp_path):
+        """
+        What it does: Kiro IDE signs in again - new tokens and a new client registration.
+        Purpose: Ensure the gateway uses the IDE's sign-in instead of renewing (and thereby
+                 voiding) the old one.
+        """
+        print("Setup: Gateway loaded; then the IDE signs in again...")
+        manager = KiroAuthManager(creds_file=str(idc_files))
+        (tmp_path / ".aws" / "sso" / "cache" / "hash_2.json").write_text(json.dumps({
+            "clientId": "client_2", "clientSecret": "secret_2",
+        }))
+        self._write_as_kiro_ide(idc_files, {
+            "accessToken": "ide_access_2",
+            "refreshToken": "ide_refresh_2",
+            "expiresAt": "2099-01-01T00:00:00.000Z",
+            "clientIdHash": "hash_2",
+            "authMethod": "IdC",
+            "provider": "Enterprise",
+            "region": "eu-west-1",
+        })
+        service = _SignInService([])
+
+        print("Action: get_access_token()...")
+        with service.patched():
+            token = await manager.get_access_token()
+
+        print(f"Verification: token={token}, client={manager._client_id}")
+        assert token == "ide_access_2"
+        assert manager._refresh_token == "ide_refresh_2"
+        assert manager._client_id == "client_2"
+        assert service.requests == []
+
+    @pytest.mark.asyncio
+    async def test_unchanged_file_is_not_reread(self, idc_files):
+        """
+        What it does: Asks for a token several times without touching the file.
+        Purpose: Ensure the per-request check is a cheap stat, not a reread.
+        """
+        manager = KiroAuthManager(creds_file=str(idc_files))
+        with patch.object(manager, "_load_credentials_from_file") as reload:
+            for _ in range(3):
+                await manager.get_access_token()
+        reload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_own_write_is_not_mistaken_for_a_change(self, idc_files):
+        """
+        What it does: Renews (which writes the file), then asks again.
+        Purpose: Ensure the gateway does not reread its own write.
+        """
+        manager = KiroAuthManager(creds_file=str(idc_files))
+        self._expire(manager)
+        with _SignInService([_oidc_ok("gw_access_2")]).patched():
+            await manager.get_access_token()
+        with patch.object(manager, "_load_credentials_from_file") as reload:
+            token = await manager.get_access_token()
+        reload.assert_not_called()
+        assert token == "gw_access_2"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("content", ["", "{cut", "[]"])
+    async def test_half_written_file_keeps_current_tokens(self, idc_files, content):
+        """
+        What it does: Catches the IDE in the middle of writing the file, then lets it finish.
+        Purpose: Ensure a broken read keeps the current tokens and the finished file is
+                 picked up on the next call.
+        """
+        manager = KiroAuthManager(creds_file=str(idc_files))
+        good = json.loads(idc_files.read_text())
+
+        idc_files.write_text(content)
+        token = await manager.get_access_token()
+        print(f"Check: during the write token={token}")
+        assert token == "ide_access_1"
+
+        self._write_as_kiro_ide(idc_files, {**good, "accessToken": "ide_access_2", "refreshToken": "ide_refresh_2"})
+        token = await manager.get_access_token()
+        print(f"Verification: after the write token={token}")
+        assert token == "ide_access_2"
+
+    @pytest.mark.asyncio
+    async def test_deleted_file_keeps_current_tokens(self, idc_files):
+        """
+        What it does: Removes the token file (e.g. sign-out in the IDE).
+        Purpose: Ensure the gateway keeps working with the token it holds.
+        """
+        manager = KiroAuthManager(creds_file=str(idc_files))
+        idc_files.unlink()
+        assert await manager.get_access_token() == "ide_access_1"
+
+    @pytest.mark.asyncio
+    async def test_incident_sequence_does_not_undo_the_ides_sign_in(self, idc_files, tmp_path):
+        """
+        What it does: Replays 2026-12-15: the gateway renews, Kiro refuses the new token,
+                      the user signs in again in Kiro IDE, Kiro refuses the gateway's token
+                      once more.
+        Purpose: Ensure the gateway neither renews uselessly nor overwrites the IDE's new
+                 sign-in, and takes the IDE's tokens for its retry.
+        """
+        print("Setup: Gateway with an expired token and a configured profile...")
+        manager = KiroAuthManager(
+            creds_file=str(idc_files),
+            profile_arn="arn:aws:codewhisperer:eu-central-1:111111111111:profile/OLD",
+        )
+        self._expire(manager)
+        service = _SignInService([_oidc_ok("gw_access_2", "gw_refresh_2")])
+
+        with service.patched():
+            print("Step 1: renewal on expiry...")
+            token = await manager.get_access_token()
+            assert token == "gw_access_2"
+
+            print("Step 2: Kiro refuses the fresh token - no second renewal...")
+            assert await manager.refresh_after_rejection(token) is None
+
+            print("Step 3: user signs in again in Kiro IDE...")
+            (tmp_path / ".aws" / "sso" / "cache" / "hash_2.json").write_text(json.dumps({
+                "clientId": "client_2", "clientSecret": "secret_2",
+            }))
+            ide_sign_in = {
+                "accessToken": "ide_access_new",
+                "refreshToken": "ide_refresh_new",
+                "expiresAt": "2099-01-01T00:00:00.000Z",
+                "clientIdHash": "hash_2",
+                "authMethod": "IdC",
+                "provider": "Enterprise",
+                "region": "eu-west-1",
+            }
+            self._write_as_kiro_ide(idc_files, ide_sign_in)
+
+            print("Step 4: Kiro refuses the gateway's token again...")
+            retry_token = await manager.refresh_after_rejection(token)
+
+        print(f"Verification: retry_token={retry_token}, renewals={len(service.requests)}")
+        assert retry_token == "ide_access_new"
+        assert len(service.requests) == 1
+        assert json.loads(idc_files.read_text()) == ide_sign_in

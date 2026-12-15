@@ -625,3 +625,91 @@ class TestEnhanceImproperlyFormedRequest:
 
         # Should fall through to generic handler, not the size-limit message
         assert "payload size exceeded" not in error_info.user_message
+
+
+# =============================================================================
+# Kiro refused the access token (HTTP 403)
+# =============================================================================
+
+from kiro.kiro_errors import TOKEN_REFUSED_HINT, is_token_refused_message
+
+
+class TestTokenRefusedMessage:
+    """Kiro's token refusal gets an explanation of its two usual causes."""
+
+    @pytest.mark.parametrize("message", [
+        "The bearer token included in the request is invalid.",
+        "The bearer token included in the request is invalid",
+        "the bearer token included in the request is invalid.",
+        "  The bearer token included in the request is invalid.  ",
+        "Invalid token",
+        "Invalid token.",
+        "INVALID TOKEN",
+    ])
+    def test_known_refusal_messages_are_recognized(self, message):
+        """
+        What it does: Checks the messages Kiro sends with a token refusal, in variants.
+        Purpose: Ensure case, spacing and a final period do not matter.
+        """
+        print(f"Action: is_token_refused_message({message!r})")
+        assert is_token_refused_message(message) is True
+
+    @pytest.mark.parametrize("message", [
+        "Improperly formed request.",
+        "Input is too long.",
+        "User is not authorized to make this call.",
+        "The bearer token included in the request is invalid. Also something else.",
+        "Invalid tokens",
+        "",
+        None,
+        42,
+    ])
+    def test_other_messages_are_not_recognized(self, message):
+        """
+        What it does: Checks messages that only look similar, and non-text values.
+        Purpose: Ensure the explanation is not attached to unrelated errors.
+        """
+        assert is_token_refused_message(message) is False
+
+    def test_refusal_gets_the_explanation(self):
+        """
+        What it does: Enhances the exact body Kiro sent on 2026-12-15.
+        Purpose: Ensure the client sees Kiro's words plus what to check: sign-in and
+                 PROFILE_ARN.
+        """
+        print("Setup: Kiro's 403 body...")
+        error_json = {
+            "message": "The bearer token included in the request is invalid.",
+            "__type": "com.amazon.kiro.runtimeservice#AccessDeniedException",
+            "reason": None,
+        }
+
+        print("Action: enhance_kiro_error()...")
+        info = enhance_kiro_error(error_json)
+
+        print(f"Verification: {info.user_message}")
+        assert info.user_message.startswith(
+            'Kiro refused the access token ("The bearer token included in the request is invalid.").'
+        )
+        assert TOKEN_REFUSED_HINT in info.user_message
+        assert "PROFILE_ARN" in info.user_message
+        assert "Sign in to Kiro again" in info.user_message
+        assert info.original_message == "The bearer token included in the request is invalid."
+        assert info.reason == "UNKNOWN"
+
+    def test_refusal_with_reason_keeps_the_reason(self):
+        """
+        What it does: Enhances a refusal that carries a reason code.
+        Purpose: Ensure the reason is still returned for classification and logs.
+        """
+        info = enhance_kiro_error({"message": "Invalid token", "reason": "TOKEN_INVALID"})
+        assert info.reason == "TOKEN_INVALID"
+        assert TOKEN_REFUSED_HINT in info.user_message
+
+    def test_known_reasons_take_priority(self):
+        """
+        What it does: Sends a known reason with a refusal-like message.
+        Purpose: Ensure existing reason-based messages are not overridden.
+        """
+        info = enhance_kiro_error({"message": "Invalid token", "reason": "MONTHLY_REQUEST_COUNT"})
+        assert info.user_message == "Monthly request limit exceeded. Account has reached its monthly quota."

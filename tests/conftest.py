@@ -1962,3 +1962,78 @@ def temp_account_credentials_files(tmp_path):
     files["account3"] = str(account3)
     
     return files
+
+
+# =============================================================================
+# Kiro refusing the access token (HTTP 403) - route-level helpers
+# =============================================================================
+
+# Body Kiro sent with HTTP 403 on 2026-12-15 when the profile in the request was withdrawn
+KIRO_TOKEN_REFUSAL_BODY: Dict[str, Any] = {
+    "message": "The bearer token included in the request is invalid.",
+    "__type": "com.amazon.kiro.runtimeservice#AccessDeniedException",
+    "reason": None,
+}
+
+
+def kiro_http_response(status_code: int, body: Dict[str, Any]) -> httpx.Response:
+    """
+    Builds a Kiro answer as httpx returns it from client.send(stream=True).
+
+    Args:
+        status_code: HTTP status
+        body: JSON body
+
+    Returns:
+        httpx.Response with an unread body
+    """
+    request = httpx.Request("POST", "https://runtime.eu-central-1.kiro.dev/generateAssistantResponse")
+    return httpx.Response(status_code, stream=httpx.ByteStream(json.dumps(body).encode()), request=request)
+
+
+def refusing_auth_manager(token: str = "token_0") -> Mock:
+    """
+    Builds an auth manager stand-in whose token Kiro refuses and cannot be cured.
+
+    Args:
+        token: Access token handed out
+
+    Returns:
+        Mock with get_access_token() and refresh_after_rejection() (which returns None)
+    """
+    from kiro.auth import KiroAuthManager
+
+    manager = Mock(spec=KiroAuthManager)
+    manager.get_access_token = AsyncMock(return_value=token)
+    manager.refresh_after_rejection = AsyncMock(return_value=None)
+    return manager
+
+
+def real_kiro_client_over_stand_in(answers: List[httpx.Response], auth_manager: Mock):
+    """
+    Replaces KiroHttpClient in a route with the real class, wired to stand-ins.
+
+    The real retry logic runs; only the network (answers given in order) and the auth
+    manager are replaced. Patch a route module's KiroHttpClient with the returned factory
+    (as side_effect).
+
+    Args:
+        answers: Kiro answers in the order they are given out
+        auth_manager: Auth manager stand-in used instead of the account's
+
+    Returns:
+        (factory, transport) - transport.send records every request sent to Kiro
+    """
+    from kiro.http_client import KiroHttpClient
+
+    remaining = list(answers)
+    transport = MagicMock()
+    transport.is_closed = False
+    transport.build_request = MagicMock(side_effect=lambda method, url, **kwargs: httpx.Request(method, url))
+    transport.send = AsyncMock(side_effect=lambda request, stream=False: remaining.pop(0))
+    transport.request = AsyncMock(side_effect=lambda method, url, **kwargs: remaining.pop(0))
+
+    def factory(_account_auth_manager, shared_client=None):
+        return KiroHttpClient(auth_manager, shared_client=transport)
+
+    return factory, transport

@@ -37,9 +37,53 @@ Example:
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, Any
+from typing import Dict, Any, Tuple
 
 from loguru import logger
+
+
+# Messages Kiro sends (with HTTP 403) when it refuses the access token itself.
+# Matched case-insensitively against the whole message, ignoring a final period.
+# Seen from runtime.{region}.kiro.dev:
+# - "The bearer token included in the request is invalid." (generateAssistantResponse and
+#   most operations)
+# - "Invalid token" (GetUsageLimits)
+TOKEN_REFUSED_MESSAGES: Tuple[str, ...] = (
+    "the bearer token included in the request is invalid",
+    "invalid token",
+)
+
+# Explanation added to a token refusal. Kiro gives the same answer for a sign-in that has
+# ended and for a token that is valid but sent with a profile the account can no longer use
+# (e.g. after an organization moved its Kiro subscription to another profile).
+TOKEN_REFUSED_HINT: str = (
+    "Either your Kiro sign-in has ended, or the Kiro profile the gateway sends "
+    "(PROFILE_ARN in .env, or profileArn in the credentials file) is no longer available "
+    "to your account - for example, after your organization moved your Kiro subscription "
+    "to another profile. Sign in to Kiro again, and check that PROFILE_ARN matches the "
+    "profile selected in Kiro IDE; restart the gateway after changing it."
+)
+
+
+def is_token_refused_message(message: str) -> bool:
+    """
+    Checks whether a Kiro error message says the access token itself was refused.
+    
+    Args:
+        message: The "message" field of Kiro's error response
+    
+    Returns:
+        True for the known token-refusal messages
+    
+    Examples:
+        >>> is_token_refused_message("The bearer token included in the request is invalid.")
+        True
+        >>> is_token_refused_message("Improperly formed request.")
+        False
+    """
+    if not isinstance(message, str):
+        return False
+    return message.strip().rstrip(".").strip().lower() in TOKEN_REFUSED_MESSAGES
 
 
 @dataclass
@@ -112,6 +156,10 @@ def enhance_kiro_error(error_json: Dict[str, Any]) -> KiroErrorInfo:
     elif reason == "INVALID_MODEL_ID":
         # Invalid model name or subscription tier insufficient
         user_message = "Invalid model ID or insufficient subscription level to use it."
+    
+    elif is_token_refused_message(original_message):
+        # Kiro refused the access token (HTTP 403) - say what usually causes it
+        user_message = f"Kiro refused the access token (\"{original_message.strip()}\"). {TOKEN_REFUSED_HINT}"
 
     elif original_message == "Improperly formed request." and reason in (None, "UNKNOWN", "null"):
         # Generic 400 error

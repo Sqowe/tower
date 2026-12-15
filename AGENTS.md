@@ -283,6 +283,7 @@ kiro-gateway/
 │   ├── models_anthropic.py          # Anthropic Pydantic models
 │   ├── network_errors.py            # Network error classification
 │   ├── kiro_errors.py               # Kiro API error enhancement
+│   ├── token_refresh_errors.py      # Token renewal failure classification (throttling, rejected sign-in)
 │   ├── exceptions.py                # Exception handlers
 │   ├── payload_guards.py            # Request payload validation
 │   ├── truncation_state.py          # Truncation state tracking
