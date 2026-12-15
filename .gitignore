@@ -33,3 +33,13 @@ requests/
 htmlcov/
 
 logs/
+
+# Local tooling (per machine, never committed anywhere)
+# Semantic search index, built by the semantic-index skill
+.index/
+.firecrawl/
+# Claude Code: session worktrees and personal settings. The rest of .claude/
+# (shared settings, skills) may be committed; the GitHub publish script
+# removes it, together with docs/chats and other agent folders.
+.claude/worktrees/
+.claude/settings.local.json
