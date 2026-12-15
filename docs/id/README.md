@@ -1,21 +1,20 @@
 <div align="center">
 
-# 👻 Kiro Gateway
+# 🗼 Sqowe Tower
 
 **Gateway proxy untuk Kiro API (Amazon Q Developer / AWS CodeWhisperer)**
 
 [🇬🇧 English](../../README.md) • [🇷🇺 Русский](../ru/README.md) • [🇨🇳 中文](../zh/README.md) • [🇪🇸 Español](../es/README.md) • 🇮🇩 Indonesia • [🇧🇷 Português](../pt/README.md) • [🇯🇵 日本語](../ja/README.md) • [🇰🇷 한국어](../ko/README.md)
 
-Dibuat dengan ❤️ oleh [@Jwadow](https://github.com/jwadow)
+Kelanjutan dari [Kiro Gateway](https://github.com/jwadow/kiro-gateway) oleh [@Jwadow](https://github.com/jwadow) — lihat [NOTICE](../../NOTICE)
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green.svg)](https://fastapi.tiangolo.com/)
-[![Sponsor](https://img.shields.io/badge/💖_Sponsor-Dukung_Pengembangan-ff69b4)](#-dukung-proyek)
 
 *Gunakan model Claude dari Kiro dengan Claude Code, OpenCode, OpenClaw, Claw Code, Codex app, Cursor, Cline, Roo Code, Kilo Code, Obsidian, OpenAI SDK, LangChain, Continue dan alat lain yang kompatibel dengan OpenAI atau Anthropic*
 
-[Model](#-model-yang-didukung) • [Fitur](#-fitur) • [Mulai Cepat](#-mulai-cepat) • [Konfigurasi](#%EF%B8%8F-konfigurasi) • [💖 Dukung](#-dukung-proyek)
+[Model](#-model-yang-didukung) • [Fitur](#-fitur) • [Mulai Cepat](#-mulai-cepat) • [Konfigurasi](#%EF%B8%8F-konfigurasi)
 
 </div>
 
@@ -84,10 +83,10 @@ Dibuat dengan ❤️ oleh [@Jwadow](https://github.com/jwadow)
 
 ```bash
 # Clone repositori (memerlukan Git)
-git clone https://github.com/Jwadow/kiro-gateway.git
-cd kiro-gateway
+git clone https://github.com/sqowe/tower.git
+cd tower
 
-# Atau unduh ZIP: Code → Download ZIP → ekstrak → buka folder kiro-gateway
+# Atau unduh ZIP: Code → Download ZIP → ekstrak → buka folder tower
 
 # Instal dependensi
 pip install -r requirements.txt
@@ -349,8 +348,8 @@ Untuk contoh konfigurasi lengkap (termasuk pengaturan region per akun), lihat [`
 
 ```bash
 # 1. Clone dan konfigurasi
-git clone https://github.com/Jwadow/kiro-gateway.git
-cd kiro-gateway
+git clone https://github.com/sqowe/tower.git
+cd tower
 cp .env.example .env
 # Edit .env dengan kredensial Anda
 
@@ -372,8 +371,8 @@ docker run -d \
   -p 8000:8000 \
   -e PROXY_API_KEY="my-super-secret-password-123" \
   -e REFRESH_TOKEN="your_refresh_token" \
-  --name kiro-gateway \
-  ghcr.io/jwadow/kiro-gateway:latest
+  --name sqowe-tower \
+  ghcr.io/sqowe/tower:latest
 ```
 
 </details>
@@ -388,8 +387,8 @@ docker run -d \
   -v ~/.aws/sso/cache:/home/kiro/.aws/sso/cache:ro \
   -e KIRO_CREDS_FILE=/home/kiro/.aws/sso/cache/kiro-auth-token.json \
   -e PROXY_API_KEY="my-super-secret-password-123" \
-  --name kiro-gateway \
-  ghcr.io/jwadow/kiro-gateway:latest
+  --name sqowe-tower \
+  ghcr.io/sqowe/tower:latest
 ```
 
 **Windows (PowerShell):**
@@ -399,8 +398,8 @@ docker run -d `
   -v ${HOME}/.aws/sso/cache:/home/kiro/.aws/sso/cache:ro `
   -e KIRO_CREDS_FILE=/home/kiro/.aws/sso/cache/kiro-auth-token.json `
   -e PROXY_API_KEY="my-super-secret-password-123" `
-  --name kiro-gateway `
-  ghcr.io/jwadow/kiro-gateway:latest
+  --name sqowe-tower `
+  ghcr.io/sqowe/tower:latest
 ```
 
 </details>
@@ -409,7 +408,7 @@ docker run -d `
 <summary>🔹 Menggunakan File .env</summary>
 
 ```bash
-docker run -d -p 8000:8000 --env-file .env --name kiro-gateway ghcr.io/jwadow/kiro-gateway:latest
+docker run -d -p 8000:8000 --env-file .env --name sqowe-tower ghcr.io/sqowe/tower:latest
 ```
 
 </details>
@@ -445,8 +444,8 @@ docker-compose pull && docker-compose up -d  # Update
 <summary>🔧 Build dari Source</summary>
 
 ```bash
-docker build -t kiro-gateway .
-docker run -d -p 8000:8000 --env-file .env kiro-gateway
+docker build -t sqowe-tower .
+docker run -d -p 8000:8000 --env-file .env sqowe-tower
 ```
 
 </details>
@@ -779,45 +778,6 @@ Lihat file [LICENSE](../../LICENSE) untuk teks lisensi lengkap.
 
 AGPL-3.0 memastikan bahwa perbaikan pada software ini menguntungkan seluruh komunitas. Jika Anda memodifikasi gateway ini dan menerapkannya sebagai layanan, Anda harus membagikan perbaikan Anda dengan pengguna Anda.
 
-### Perjanjian Lisensi Kontributor (CLA)
-
-Dengan mengirimkan kontribusi ke proyek ini, Anda menyetujui ketentuan [Perjanjian Lisensi Kontributor (CLA)](../../CLA.md) kami. Ini memastikan bahwa:
-- Anda memiliki hak untuk mengirimkan kontribusi
-- Anda memberikan hak kepada pengelola untuk menggunakan dan melisensi ulang kontribusi Anda
-- Proyek tetap dilindungi secara hukum
-
----
-
-## 💖 Dukung Proyek
-
-<div align="center">
-
-<img src="https://raw.githubusercontent.com/Tarikul-Islam-Anik/Animated-Fluent-Emojis/master/Emojis/Smilies/Smiling%20Face%20with%20Hearts.png" alt="Love" width="80" />
-
-**Jika proyek ini menghemat waktu atau uang Anda, pertimbangkan untuk mendukungnya!**
-
-Setiap kontribusi membantu menjaga proyek ini tetap hidup dan berkembang
-
-<br>
-
-### 🤑 Donasi
-
-[**☕ Dukungan Sekali**](https://app.lava.top/products/b4e34d12-3b6b-49b7-be50-50b6a20ed262/f3ea941f-de73-4ad1-bbb6-f82042ef8132)
-
-<br>
-
-### 🪙 Atau kirim crypto
-
-| Mata Uang | Jaringan | Alamat |
-|:---------:|:--------:|:-------|
-| **USDT** | TRC20 | `TSVtgRc9pkC1UgcbVeijBHjFmpkYHDRu26` |
-| **BTC** | Bitcoin | `12GZqxqpcBsqJ4Vf1YreLqwoMGvzBPgJq6` |
-| **ETH** | Ethereum | `0xc86eab3bba3bbaf4eb5b5fff8586f1460f1fd395` |
-| **SOL** | Solana | `9amykF7KibZmdaw66a1oqYJyi75fRqgdsqnG66AK3jvh` |
-| **TON** | TON | `UQBVh8T1H3GI7gd7b-_PPNnxHYYxptrcCVf3qQk5v41h3QTM` |
-
-</div>
-
 ---
 
 ## ⚠️ Penafian
@@ -828,6 +788,6 @@ Proyek ini tidak berafiliasi dengan, didukung oleh, atau disponsori oleh Amazon 
 
 <div align="center">
 
-**[⬆ Kembali ke Atas](#-kiro-gateway)**
+**[⬆ Kembali ke Atas](#-sqowe-tower)**
 
 </div>

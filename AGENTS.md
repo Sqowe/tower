@@ -1,10 +1,10 @@
-# AGENTS.md - Guide for AI Agents Working in Kiro Gateway
+# AGENTS.md - Guide for AI Agents Working in Sqowe Tower
 
-This document provides essential information for AI agents (Claude, GPT, etc.) working in the Kiro Gateway codebase.
+This document provides essential information for AI agents (Claude, GPT, etc.) working in the Sqowe Tower codebase.
 
 ## Project Philosophy
 
-**Kiro Gateway is a transparent proxy with minimal, purposeful modifications.**
+**Sqowe Tower is a transparent proxy with minimal, purposeful modifications.**
 
 This is a **reverse engineering project** for Kiro API (Amazon Q Developer). We expose undocumented functionality and work around API quirks. Transparency means being clear about what we add, not refusing to add anything.
 
@@ -113,7 +113,7 @@ When debugging this error, systematic testing is required to identify the actual
 
 ## Project Overview
 
-**Kiro Gateway** is a Python FastAPI proxy server that provides OpenAI-compatible and Anthropic-compatible APIs for Kiro (Amazon Q Developer / AWS CodeWhisperer). It translates requests between different API formats and handles authentication, streaming, model resolution, and error handling.
+**Sqowe Tower** (continues [jwadow/kiro-gateway](https://github.com/jwadow/kiro-gateway), see NOTICE) is a Python FastAPI proxy server that provides OpenAI-compatible and Anthropic-compatible APIs for Kiro (Amazon Q Developer / AWS CodeWhisperer). It translates requests between different API formats and handles authentication, streaming, model resolution, and error handling.
 
 - **Language**: Python 3.10+
 - **Framework**: FastAPI with uvicorn
@@ -194,15 +194,15 @@ pip install -r requirements.txt
 
 ```bash
 # Build Docker image
-docker build -t kiro-gateway .
+docker build -t sqowe-tower .
 
 # Run with Docker (using environment variables)
 docker run -d \
   -p 8000:8000 \
   -e PROXY_API_KEY="your-secret-key" \
   -e REFRESH_TOKEN="your-refresh-token" \
-  --name kiro-gateway \
-  kiro-gateway
+  --name sqowe-tower \
+  sqowe-tower
 
 # Run with docker-compose (recommended)
 docker-compose up -d
@@ -225,8 +225,8 @@ docker run -d \
   -v ~/.aws/sso/cache:/home/kiro/.aws/sso/cache:ro \
   -e KIRO_CREDS_FILE=/home/kiro/.aws/sso/cache/kiro-auth-token.json \
   -e PROXY_API_KEY="your-secret-key" \
-  --name kiro-gateway \
-  kiro-gateway
+  --name sqowe-tower \
+  sqowe-tower
 
 # Mount kiro-cli database
 docker run -d \
@@ -234,8 +234,8 @@ docker run -d \
   -v ~/.local/share/kiro-cli:/home/kiro/.local/share/kiro-cli \
   -e KIRO_CLI_DB_FILE=/home/kiro/.local/share/kiro-cli/data.sqlite3 \
   -e PROXY_API_KEY="your-secret-key" \
-  --name kiro-gateway \
-  kiro-gateway
+  --name sqowe-tower \
+  sqowe-tower
 ```
 
 **Docker Features:**
@@ -257,7 +257,7 @@ docker run -d \
 ## Project Structure
 
 ```
-kiro-gateway/
+tower/
 ├── main.py                          # Application entry point
 ├── kiro/                            # Main package
 │   ├── __init__.py                  # Package exports
@@ -879,11 +879,11 @@ DEBUG_MODE="errors" python main.py
 - **tests/README.md**: Testing documentation
 - **.env.example**: Configuration template
 - **docs/en/REASONING.md**: How reasoning settings, reasoning output, refusals and system-role messages are handled
-- **GitHub Issues**: https://github.com/jwadow/kiro-gateway/issues
+- **GitHub Issues**: https://github.com/sqowe/tower/issues
 
 ## Summary
 
-Kiro Gateway is a well-architected Python FastAPI application with:
+Sqowe Tower is a well-architected Python FastAPI application with:
 
 - ✅ Modular design with clear separation of concerns
 - ✅ Comprehensive test suite with complete network isolation

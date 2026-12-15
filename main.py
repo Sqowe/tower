@@ -713,7 +713,7 @@ def print_startup_banner(host: str, port: int) -> None:
     url = f"http://{display_host}:{port}"
     
     print()
-    print(f"  {WHITE}{BOLD}👻 {APP_TITLE} v{APP_VERSION}{RESET}")
+    print(f"  {WHITE}{BOLD}🗼 {APP_TITLE} v{APP_VERSION}{RESET}")
     print()
     print(f"  {WHITE}Server running at:{RESET}")
     print(f"  {GREEN}{BOLD}➜  {url}{RESET}")

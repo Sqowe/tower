@@ -1,21 +1,20 @@
 <div align="center">
 
-# 👻 Kiro Gateway
+# 🗼 Sqowe Tower
 
 **Gateway proxy para Kiro API (Amazon Q Developer / AWS CodeWhisperer)**
 
 [🇬🇧 English](../../README.md) • [🇷🇺 Русский](../ru/README.md) • [🇨🇳 中文](../zh/README.md) • [🇪🇸 Español](../es/README.md) • [🇮🇩 Indonesia](../id/README.md) • 🇧🇷 Português • [🇯🇵 日本語](../ja/README.md) • [🇰🇷 한국어](../ko/README.md)
 
-Feito com ❤️ por [@Jwadow](https://github.com/jwadow)
+Continuação do [Kiro Gateway](https://github.com/jwadow/kiro-gateway) de [@Jwadow](https://github.com/jwadow) — veja [NOTICE](../../NOTICE)
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green.svg)](https://fastapi.tiangolo.com/)
-[![Sponsor](https://img.shields.io/badge/💖_Sponsor-Apoie_o_Desenvolvimento-ff69b4)](#-apoie-o-projeto)
 
 *Use modelos Claude do Kiro com Claude Code, OpenCode, OpenClaw, Claw Code, Codex app, Cursor, Cline, Roo Code, Kilo Code, Obsidian, OpenAI SDK, LangChain, Continue e outras ferramentas compatíveis com OpenAI ou Anthropic*
 
-[Modelos](#-modelos-suportados) • [Recursos](#-recursos) • [Início Rápido](#-início-rápido) • [Configuração](#%EF%B8%8F-configuração) • [💖 Apoiar](#-apoie-o-projeto)
+[Modelos](#-modelos-suportados) • [Recursos](#-recursos) • [Início Rápido](#-início-rápido) • [Configuração](#%EF%B8%8F-configuração)
 
 </div>
 
@@ -84,10 +83,10 @@ Feito com ❤️ por [@Jwadow](https://github.com/jwadow)
 
 ```bash
 # Clone o repositório (requer Git)
-git clone https://github.com/Jwadow/kiro-gateway.git
-cd kiro-gateway
+git clone https://github.com/sqowe/tower.git
+cd tower
 
-# Ou baixe o ZIP: Code → Download ZIP → extraia → abra a pasta kiro-gateway
+# Ou baixe o ZIP: Code → Download ZIP → extraia → abra a pasta tower
 
 # Instale as dependências
 pip install -r requirements.txt
@@ -349,8 +348,8 @@ Para exemplos de configuração completos (incluindo configurações de região 
 
 ```bash
 # 1. Clone e configure
-git clone https://github.com/Jwadow/kiro-gateway.git
-cd kiro-gateway
+git clone https://github.com/sqowe/tower.git
+cd tower
 cp .env.example .env
 # Edite .env com suas credenciais
 
@@ -372,8 +371,8 @@ docker run -d \
   -p 8000:8000 \
   -e PROXY_API_KEY="my-super-secret-password-123" \
   -e REFRESH_TOKEN="your_refresh_token" \
-  --name kiro-gateway \
-  ghcr.io/jwadow/kiro-gateway:latest
+  --name sqowe-tower \
+  ghcr.io/sqowe/tower:latest
 ```
 
 </details>
@@ -388,8 +387,8 @@ docker run -d \
   -v ~/.aws/sso/cache:/home/kiro/.aws/sso/cache:ro \
   -e KIRO_CREDS_FILE=/home/kiro/.aws/sso/cache/kiro-auth-token.json \
   -e PROXY_API_KEY="my-super-secret-password-123" \
-  --name kiro-gateway \
-  ghcr.io/jwadow/kiro-gateway:latest
+  --name sqowe-tower \
+  ghcr.io/sqowe/tower:latest
 ```
 
 **Windows (PowerShell):**
@@ -399,8 +398,8 @@ docker run -d `
   -v ${HOME}/.aws/sso/cache:/home/kiro/.aws/sso/cache:ro `
   -e KIRO_CREDS_FILE=/home/kiro/.aws/sso/cache/kiro-auth-token.json `
   -e PROXY_API_KEY="my-super-secret-password-123" `
-  --name kiro-gateway `
-  ghcr.io/jwadow/kiro-gateway:latest
+  --name sqowe-tower `
+  ghcr.io/sqowe/tower:latest
 ```
 
 </details>
@@ -409,7 +408,7 @@ docker run -d `
 <summary>🔹 Usando Arquivo .env</summary>
 
 ```bash
-docker run -d -p 8000:8000 --env-file .env --name kiro-gateway ghcr.io/jwadow/kiro-gateway:latest
+docker run -d -p 8000:8000 --env-file .env --name sqowe-tower ghcr.io/sqowe/tower:latest
 ```
 
 </details>
@@ -445,8 +444,8 @@ docker-compose pull && docker-compose up -d  # Atualizar
 <summary>🔧 Compilar do Código-Fonte</summary>
 
 ```bash
-docker build -t kiro-gateway .
-docker run -d -p 8000:8000 --env-file .env kiro-gateway
+docker build -t sqowe-tower .
+docker run -d -p 8000:8000 --env-file .env sqowe-tower
 ```
 
 </details>
@@ -779,45 +778,6 @@ Veja o arquivo [LICENSE](../../LICENSE) para o texto completo da licença.
 
 AGPL-3.0 garante que melhorias neste software beneficiem toda a comunidade. Se você modificar este gateway e implantá-lo como um serviço, você deve compartilhar suas melhorias com seus usuários.
 
-### Acordo de Licença de Contribuidor (CLA)
-
-Ao enviar uma contribuição para este projeto, você concorda com os termos do nosso [Acordo de Licença de Contribuidor (CLA)](../../CLA.md). Isso garante que:
-- Você tem o direito de enviar a contribuição
-- Você concede ao mantenedor direitos de usar e relicenciar sua contribuição
-- O projeto permanece legalmente protegido
-
----
-
-## 💖 Apoie o Projeto
-
-<div align="center">
-
-<img src="https://raw.githubusercontent.com/Tarikul-Islam-Anik/Animated-Fluent-Emojis/master/Emojis/Smilies/Smiling%20Face%20with%20Hearts.png" alt="Love" width="80" />
-
-**Se este projeto economizou seu tempo ou dinheiro, considere apoiá-lo!**
-
-Cada contribuição ajuda a manter este projeto vivo e crescendo
-
-<br>
-
-### 🤑 Doar
-
-[**☕ Apoio Único**](https://app.lava.top/products/b4e34d12-3b6b-49b7-be50-50b6a20ed262/f3ea941f-de73-4ad1-bbb6-f82042ef8132)
-
-<br>
-
-### 🪙 Ou envie criptomoedas
-
-| Moeda | Rede | Endereço |
-|:-----:|:----:|:---------|
-| **USDT** | TRC20 | `TSVtgRc9pkC1UgcbVeijBHjFmpkYHDRu26` |
-| **BTC** | Bitcoin | `12GZqxqpcBsqJ4Vf1YreLqwoMGvzBPgJq6` |
-| **ETH** | Ethereum | `0xc86eab3bba3bbaf4eb5b5fff8586f1460f1fd395` |
-| **SOL** | Solana | `9amykF7KibZmdaw66a1oqYJyi75fRqgdsqnG66AK3jvh` |
-| **TON** | TON | `UQBVh8T1H3GI7gd7b-_PPNnxHYYxptrcCVf3qQk5v41h3QTM` |
-
-</div>
-
 ---
 
 ## ⚠️ Aviso Legal
@@ -828,6 +788,6 @@ Este projeto não é afiliado, endossado ou patrocinado pela Amazon Web Services
 
 <div align="center">
 
-**[⬆ Voltar ao Topo](#-kiro-gateway)**
+**[⬆ Voltar ao Topo](#-sqowe-tower)**
 
 </div>

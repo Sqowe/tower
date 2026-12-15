@@ -1,21 +1,20 @@
 <div align="center">
 
-# 👻 Kiro Gateway
+# 🗼 Sqowe Tower
 
 **Kiro API (Amazon Q Developer / AWS CodeWhisperer) 用プロキシゲートウェイ**
 
 [🇬🇧 English](../../README.md) • [🇷🇺 Русский](../ru/README.md) • [🇨🇳 中文](../zh/README.md) • [🇪🇸 Español](../es/README.md) • [🇮🇩 Indonesia](../id/README.md) • [🇧🇷 Português](../pt/README.md) • 🇯🇵 日本語 • [🇰🇷 한국어](../ko/README.md)
 
-[@Jwadow](https://github.com/jwadow) が ❤️ を込めて作成
+[@Jwadow](https://github.com/jwadow) による [Kiro Gateway](https://github.com/jwadow/kiro-gateway) を引き継ぐプロジェクトです — 詳しくは [NOTICE](../../NOTICE) を参照
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green.svg)](https://fastapi.tiangolo.com/)
-[![Sponsor](https://img.shields.io/badge/💖_Sponsor-開発を支援-ff69b4)](#-プロジェクトを支援)
 
 *Kiro の Claude モデルを Claude Code、OpenCode、OpenClaw、Claw Code、Codex app、Cursor、Cline、Roo Code、Kilo Code、Obsidian、OpenAI SDK、LangChain、Continue などの OpenAI または Anthropic 互換ツールで使用*
 
-[モデル](#-対応モデル) • [機能](#-機能) • [クイックスタート](#-クイックスタート) • [設定](#%EF%B8%8F-設定) • [💖 サポート](#-プロジェクトを支援)
+[モデル](#-対応モデル) • [機能](#-機能) • [クイックスタート](#-クイックスタート) • [設定](#%EF%B8%8F-設定)
 
 </div>
 
@@ -84,10 +83,10 @@
 
 ```bash
 # リポジトリをクローン（Git が必要）
-git clone https://github.com/Jwadow/kiro-gateway.git
-cd kiro-gateway
+git clone https://github.com/sqowe/tower.git
+cd tower
 
-# または ZIP をダウンロード：Code → Download ZIP → 解凍 → kiro-gateway フォルダを開く
+# または ZIP をダウンロード：Code → Download ZIP → 解凍 → tower フォルダを開く
 
 # 依存関係をインストール
 pip install -r requirements.txt
@@ -349,8 +348,8 @@ ACCOUNT_SYSTEM=true
 
 ```bash
 # 1. クローンと設定
-git clone https://github.com/Jwadow/kiro-gateway.git
-cd kiro-gateway
+git clone https://github.com/sqowe/tower.git
+cd tower
 cp .env.example .env
 # .env を認証情報で編集
 
@@ -372,8 +371,8 @@ docker run -d \
   -p 8000:8000 \
   -e PROXY_API_KEY="my-super-secret-password-123" \
   -e REFRESH_TOKEN="your_refresh_token" \
-  --name kiro-gateway \
-  ghcr.io/jwadow/kiro-gateway:latest
+  --name sqowe-tower \
+  ghcr.io/sqowe/tower:latest
 ```
 
 </details>
@@ -388,8 +387,8 @@ docker run -d \
   -v ~/.aws/sso/cache:/home/kiro/.aws/sso/cache:ro \
   -e KIRO_CREDS_FILE=/home/kiro/.aws/sso/cache/kiro-auth-token.json \
   -e PROXY_API_KEY="my-super-secret-password-123" \
-  --name kiro-gateway \
-  ghcr.io/jwadow/kiro-gateway:latest
+  --name sqowe-tower \
+  ghcr.io/sqowe/tower:latest
 ```
 
 **Windows (PowerShell):**
@@ -399,8 +398,8 @@ docker run -d `
   -v ${HOME}/.aws/sso/cache:/home/kiro/.aws/sso/cache:ro `
   -e KIRO_CREDS_FILE=/home/kiro/.aws/sso/cache/kiro-auth-token.json `
   -e PROXY_API_KEY="my-super-secret-password-123" `
-  --name kiro-gateway `
-  ghcr.io/jwadow/kiro-gateway:latest
+  --name sqowe-tower `
+  ghcr.io/sqowe/tower:latest
 ```
 
 </details>
@@ -409,7 +408,7 @@ docker run -d `
 <summary>🔹 .env ファイルを使用</summary>
 
 ```bash
-docker run -d -p 8000:8000 --env-file .env --name kiro-gateway ghcr.io/jwadow/kiro-gateway:latest
+docker run -d -p 8000:8000 --env-file .env --name sqowe-tower ghcr.io/sqowe/tower:latest
 ```
 
 </details>
@@ -445,8 +444,8 @@ docker-compose pull && docker-compose up -d  # 更新
 <summary>🔧 ソースからビルド</summary>
 
 ```bash
-docker build -t kiro-gateway .
-docker run -d -p 8000:8000 --env-file .env kiro-gateway
+docker build -t sqowe-tower .
+docker run -d -p 8000:8000 --env-file .env sqowe-tower
 ```
 
 </details>
@@ -779,45 +778,6 @@ DEBUG_MODE=errors
 
 AGPL-3.0 は、このソフトウェアへの改善がコミュニティ全体に利益をもたらすことを保証します。このゲートウェイを変更してサービスとしてデプロイする場合、改善をユーザーと共有する必要があります。
 
-### コントリビューターライセンス契約 (CLA)
-
-このプロジェクトへの貢献を提出することで、[コントリビューターライセンス契約 (CLA)](../../CLA.md) の条件に同意したことになります。これにより以下が保証されます：
-- 貢献を提出する権利があること
-- メンテナーに貢献を使用および再ライセンスする権利を付与すること
-- プロジェクトが法的に保護されること
-
----
-
-## 💖 プロジェクトを支援
-
-<div align="center">
-
-<img src="https://raw.githubusercontent.com/Tarikul-Islam-Anik/Animated-Fluent-Emojis/master/Emojis/Smilies/Smiling%20Face%20with%20Hearts.png" alt="Love" width="80" />
-
-**このプロジェクトが時間やお金を節約したなら、支援をご検討ください！**
-
-すべての貢献がこのプロジェクトの維持と成長に役立ちます
-
-<br>
-
-### 🤑 寄付
-
-[**☕ 一回限りのサポート**](https://app.lava.top/products/b4e34d12-3b6b-49b7-be50-50b6a20ed262/f3ea941f-de73-4ad1-bbb6-f82042ef8132)
-
-<br>
-
-### 🪙 または暗号通貨を送信
-
-| 通貨 | ネットワーク | アドレス |
-|:----:|:----------:|:--------|
-| **USDT** | TRC20 | `TSVtgRc9pkC1UgcbVeijBHjFmpkYHDRu26` |
-| **BTC** | Bitcoin | `12GZqxqpcBsqJ4Vf1YreLqwoMGvzBPgJq6` |
-| **ETH** | Ethereum | `0xc86eab3bba3bbaf4eb5b5fff8586f1460f1fd395` |
-| **SOL** | Solana | `9amykF7KibZmdaw66a1oqYJyi75fRqgdsqnG66AK3jvh` |
-| **TON** | TON | `UQBVh8T1H3GI7gd7b-_PPNnxHYYxptrcCVf3qQk5v41h3QTM` |
-
-</div>
-
 ---
 
 ## ⚠️ 免責事項
@@ -828,6 +788,6 @@ AGPL-3.0 は、このソフトウェアへの改善がコミュニティ全体�
 
 <div align="center">
 
-**[⬆ トップに戻る](#-kiro-gateway)**
+**[⬆ トップに戻る](#-sqowe-tower)**
 
 </div>

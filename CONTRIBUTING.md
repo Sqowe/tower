@@ -1,10 +1,10 @@
-# Contributing to Kiro Gateway
+# Contributing to Sqowe Tower
 
 Thanks for your interest in contributing!
 
 ## Philosophy
 
-Kiro Gateway is a **transparent proxy** - we fix API-level issues while preserving user intent. When solving problems, we build systems that handle entire classes of issues, not one-off patches. We test paranoidly (happy path + edge cases + error scenarios), write clean code (type hints, docstrings, logging), and make errors actionable for users.
+Sqowe Tower is a **transparent proxy** - we fix API-level issues while preserving user intent. When solving problems, we build systems that handle entire classes of issues, not one-off patches. We test paranoidly (happy path + edge cases + error scenarios), write clean code (type hints, docstrings, logging), and make errors actionable for users.
 
 ## Getting Started
 
@@ -68,9 +68,9 @@ All contributors must sign the Contributor License Agreement (automated via bot)
 
 ## Questions?
 
-- **Bug reports:** [Open an issue](https://github.com/jwadow/kiro-gateway/issues)
+- **Bug reports:** [Open an issue](https://github.com/sqowe/tower/issues)
 - **Feature ideas:** Discuss in an issue first
-- **Questions:** [Start a discussion](https://github.com/jwadow/kiro-gateway/discussions)
+- **Questions:** [Start a discussion](https://github.com/sqowe/tower/discussions)
 
 ## Recognition
 

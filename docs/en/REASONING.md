@@ -1,4 +1,4 @@
-# How Kiro Gateway Handles Reasoning
+# How Sqowe Tower Handles Reasoning
 
 This document describes what happens to a client's reasoning ("thinking") setting on its way to Kiro, and what happens to the model's reasoning on its way back. It also covers two things that travel the same paths: system-role messages inside a conversation, and the stop reason Kiro reports, including refusals.
 
