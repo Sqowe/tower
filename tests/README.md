@@ -76,6 +76,7 @@ tests/
 │   ├── test_account_manager.py     # AccountManager tests (failover, Circuit Breaker, sticky behavior, state persistence)
 │   ├── test_auth_manager.py        # KiroAuthManager tests (including api_region parameter priority; renewal discipline: throttling, 30 s interval, refusals, shared token file)
 │   ├── test_cache.py               # ModelInfoCache tests (is_valid_model, add_hidden_model)
+│   ├── test_ci_workflow.py         # GitHub Actions workflow checks (permissions, Node.js 24 action versions, pinned scanner, scan never blocks publishing, image tags)
 │   ├── test_config.py              # Configuration tests (SERVER_HOST, SERVER_PORT, LOG_LEVEL, Account System constants)
 │   ├── test_converters_anthropic.py # Anthropic Messages API → Kiro converter tests
 │   ├── test_converters_core.py     # Shared conversion logic tests (UnifiedMessage, merging, truncation recovery system prompt)
