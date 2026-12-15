@@ -625,7 +625,7 @@ STATE_SAVE_INTERVAL_SECONDS: int = int(os.getenv("STATE_SAVE_INTERVAL_SECONDS", 
 # Application Identity
 # ==================================================================================================
 
-APP_VERSION: str = "2.4.dev.13"
+APP_VERSION: str = "2.5.0"
 APP_TITLE: str = "Sqowe Tower"
 APP_DESCRIPTION: str = (
     "OpenAI- and Anthropic-compatible gateway for Kiro (Amazon Q Developer / AWS CodeWhisperer). "
